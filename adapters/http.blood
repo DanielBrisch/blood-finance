@@ -5,6 +5,7 @@ priv const PIX: u32 = 1
 priv const REFUND: u32 = 2
 priv const GET_PIX: u32 = 3
 priv const BALANCE: u32 = 4
+priv const STATEMENT: u32 = 5
 priv const MAX_BODY: u64 = 16_384
 
 @derive(std.Json)
@@ -22,6 +23,10 @@ pub struct Pix { pub id: str, pub original_id: str, pub state: str, pub reason: 
 @derive(std.Json)
 pub struct CurrentBalance { pub available: u64, pub pending_debit: u64, pub pending_credit: u64 }
 
+/// `at` is the ledger's clock, in nanoseconds. Money leaving the account is negative.
+@derive(std.Json)
+pub struct StatementLine { pub at: u64, pub pix: str, pub amount: i64, pub balance: i64 }
+
 @derive(std.Json)
 pub struct ApiError { pub error: str }
 
@@ -33,6 +38,7 @@ pub layer adapters.api.Routes: http.Exchange {
         b.add_with_plan(.Post, "/v1/pix/{id}/refunds", REFUND, .Worker { max_bytes: .Some(MAX_BODY) })?
         b.add_with_plan(.Get, "/v1/pix/{id}", GET_PIX, .Worker {})?
         b.add_with_plan(.Get, "/v1/accounts/{id}/balance", BALANCE, .Worker {})?
+        b.add_with_plan(.Get, "/v1/accounts/{id}/statement", STATEMENT, .Worker {})?
     }
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.unmatched_response(req) ?? http.Response.status(404)) }
 }
@@ -79,6 +85,12 @@ priv fn respond(ispb: str, route: u32, req: http.Request) -> http.Response
         let account = std.num.parse_u64((req.param(0) ?? "")) ?? return error(404, "not_found")
         let .Some(s) = core.ports.Ledger.balance(account)? else { return error(404, "not_found") }
         return http.Response.json(200, CurrentBalance { available: s.available, pending_debit: s.pending_debit, pending_credit: s.pending_credit })
+    }
+    if route == STATEMENT {
+        let account = std.num.parse_u64((req.param(0) ?? "")) ?? return error(404, "not_found")
+        if core.ports.Transactions.account(account)?.is_none() { return error(404, "not_found") }
+        let entries = core.ports.Transactions.statement(account)?
+        return http.Response.json(200, entries.map({ e => StatementLine { at: e.sequence, pix: e.transaction.clone(), amount: e.amount, balance: e.balance } }))
     }
     let key = req.header("Idempotency-Key") ?? ""
     if key.is_empty() || key.len() > 100 { return error(400, "idempotency_key") }

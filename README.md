@@ -24,8 +24,8 @@ A high-volume Pix simulator, incoming and outgoing, written in [Blood](https://b
 | Piece | Role |
 |---|---|
 | TigerBeetle | Ledger: owns balances and reservations |
-| Postgres | Transactions, accounts, Pix keys and the outbox |
-| RabbitMQ | The `pix.out` and `spi.in` queues |
+| Postgres | Requests, accounts, Pix keys and the outbox; states and statements, written from the ledger events |
+| RabbitMQ | The `pix.out`, `spi.in` and `ledger.events` queues |
 | Redis | Idempotency shortcut and cache for the Pix key directory (DICT) |
 | Temporal | Long flows only: unanswered Pix and reconciliation |
 
@@ -37,9 +37,13 @@ A high-volume Pix simulator, incoming and outgoing, written in [Blood](https://b
 
 **Refund (`pacs.004`):** follows the same path as a Pix, full or partial, within 90 days and never above the original amount.
 
+**From the ledger to the database:** money moves in TigerBeetle first. Its own change data capture (`tigerbeetle amqp`) publishes each movement to RabbitMQ, and only then does the worker write the new state and the statement entries to Postgres. The rejection code travels inside the void itself. The worker writes a state directly only when no money moved, as in a Pix without funds. The request itself is stored before the movement, because the ledger does not know who is paying whom.
+
+So `GET /v1/pix/{id}` may lag a moment behind the balance, which comes straight from TigerBeetle. If the CDC stops, Pix keep moving in the ledger, and the database catches up when it returns.
+
 What protects the money:
 
-- Repeating any message is safe: transfer ids derive from the Pix id.
+- Repeating any message is safe: transfer ids derive from the Pix id, and each ledger event is stored once.
 - TigerBeetle itself prevents negative balances.
 - A missing answer never voids a reservation, because the SPI may already have settled. Temporal keeps asking until there is an outcome.
 - Amounts are always whole cents.
@@ -81,7 +85,7 @@ scripts/start-temporal.sh    # optional
 bin/loadgen setup 1000       # accounts with a fictional balance
 
 bin/loadgen load mixed 15 64 400   # 15 s, 64 clients, 400 Pix/s
-bin/loadgen check                  # database, ledger and SPI must match
+bin/loadgen check                  # database, statements, ledger and SPI must match
 scripts/stop.sh
 ```
 
@@ -97,8 +101,9 @@ Every `POST` requires the `Idempotency-Key` header. Amounts are in cents.
 | `POST /v1/pix/{id}/refunds` | `{"amount":500}` |
 | `GET /v1/pix/{id}` | |
 | `GET /v1/accounts/{id}/balance` | |
+| `GET /v1/accounts/{id}/statement` | |
 
-Instead of `key`, a payment accepts `"payee":{"ispb","branch","account","document","name"}`, where `ispb` is the 8-digit bank identifier. `setup` creates the keys `customer-N`, held here, and `external-N`, at another PSP.
+The statement returns the last 100 entries, newest first. Instead of `key`, a payment accepts `"payee":{"ispb","branch","account","document","name"}`, where `ispb` is the 8-digit bank identifier. `setup` creates the keys `customer-N`, held here, and `external-N`, at another PSP.
 
 ## Simulated SPI
 
@@ -114,10 +119,10 @@ blood test pkg/iso20022
 blood test pkg/icom
 blood test apps/spi-sim
 blood test adapters          # needs the services running and leaves data behind; run scripts/reset.sh afterwards
-scripts/test-failures.sh     # failing SPI and killed worker; the money must balance
+scripts/test-failures.sh     # failing SPI, killed worker and CDC; the money must balance
 ```
 
-In three consecutive runs of the failure test, with clean data and the worker killed three times in each, about 14,000 Pix per run reached an outcome and the money balanced.
+In three consecutive runs of the failure test, with clean data and the worker and the CDC killed three times in each, every Pix (6,050 to 25,522 per run) reached an outcome and the money balanced.
 
 ## Measured throughput
 
@@ -125,14 +130,14 @@ Everything on a single computer (Ryzen 5 5600, 16 GB, WSL2 with 4 GB and 4 proce
 
 | Load | Pix/s | p50 | p95 | p99 |
 |---|---|---|---|---|
-| Mixed, paced at 400/s, `stress` | 396 | 0.13 to 0.25 s | 0.8 to 2.0 s | 1.0 to 2.4 s |
-| Mixed, paced at 400/s, `bacen` | 366 | 0.14 to 0.27 s | 1.0 to 2.1 s | 1.4 to 2.5 s |
-| Mixed, maximum, `stress` | 1,265 | queued | | |
-| Incoming only, maximum | 1,758 | queued | | |
-| Internal only, maximum | 1,142 | 0.16 s | 0.40 s | 0.48 s |
-| Outgoing only, maximum | 596 | queued | | |
+| Mixed, paced at 400/s, `stress` | 396 | 0.09 to 0.19 s | 0.6 to 1.1 s | 0.8 to 1.5 s |
+| Mixed, paced at 400/s, `bacen` | 398 | 0.06 to 0.13 s | 0.2 to 0.3 s | 0.2 to 0.4 s |
+| Mixed, maximum, `stress` | 2,874 | queued | | |
+| Incoming only, 5,000/s offered | 2,688 | queued | | |
+| Outgoing only, maximum | 1,855 | 0.44 s | 0.93 s | 1.07 s |
+| Internal only, maximum | 1,677 | 0.13 s | 0.34 s | 0.44 s |
 
-Ranges cover the three kinds of Pix. Latency runs from receipt to the final state.
+Ranges cover the three kinds of Pix. Latency runs from receipt to the final state in Postgres, so it includes the CDC. Each line is a single run on clean data, and results vary: beyond the maximum the queues grow and throughput can drop, down to 826/s in one 8 s run with 5,000/s offered.
 
 The bottleneck is the disk, not the CPU. Postgres, TigerBeetle and RabbitMQ all wait for each write to reach the same SSD. The numbers varied a lot between runs, and another heavy program on the same disk slows everything down or stalls Temporal. Measure again on your own machine.
 

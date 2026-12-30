@@ -1,0 +1,45 @@
+/// Reads what TigerBeetle publishes through its change data capture (`tigerbeetle amqp`).
+namespace adapters.cdc
+
+/// One event of the PSP ledger. `.None` when the message is not one we understand.
+pub fn movement(body: [u8]) -> Option<core.ports.Movement> {
+    let event = std.json.decode_value_bytes(body, 8) ?? return .None
+    let transfer = event.get("transfer") ?? return .None
+    let debit = event.get("debit_account") ?? return .None
+    let credit = event.get("credit_account") ?? return .None
+    let (stage, id): (core.ports.Stage, str) = match text(event, "type")? {
+        "single_phase" => (.Posted, "id"),
+        "two_phase_pending" => (.Reserved, "id"),
+        "two_phase_posted" => (.Posted, "pending_id"),
+        "two_phase_voided" => (.Voided, "pending_id"),
+        _ => return .None,
+    }
+    .Some(core.ports.Movement {
+        sequence: number(event, "timestamp")?
+        reference: text(transfer, id)?
+        stage
+        debit: account(debit)?
+        credit: account(credit)?
+        amount: number(transfer, "amount")?
+        debit_balance: balance(debit)?
+        credit_balance: balance(credit)?
+        reason: if stage == .Voided { adapters.ledger.unpack_reason(number(transfer, "user_data_32")?) } else { "" }
+    })
+}
+
+/// Small integers come as JSON numbers and large ones as strings.
+priv fn text(v: std.json.Value, key: str) -> Option<str> {
+    match v.get(key) ?? return .None {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn number(v: std.json.Value, key: str) -> Option<u64> { try std.num.parse_u64(text(v, key)?) }
+
+priv fn account(v: std.json.Value) -> Option<u64> { adapters.ledger.parse_id(text(v, "id")?).map({ move id => id.lo }) }
+
+priv fn balance(v: std.json.Value) -> Option<i64> {
+    .Some(number(v, "credits_posted")?.to_i64() - number(v, "debits_posted")?.to_i64())
+}

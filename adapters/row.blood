@@ -20,6 +20,7 @@ struct Row {
     state: u64
     reason: str
     created_at: i64
+    ledger_ref: str = ""
 }
 
 @derive(std.Json)
@@ -27,6 +28,12 @@ struct Request { data: Row, key: str }
 
 @derive(std.Json)
 struct Advance { id: str, state: u64, reason: str }
+
+@derive(std.Json)
+struct Moved { seq: u64, ref: str, state: u64, reason: str, debit: u64, credit: u64, amount: u64, debit_balance: i64, credit_balance: i64 }
+
+@derive(std.Json)
+struct Line { seq: u64, transaction_id: str, amount: i64, balance: i64 }
 
 @derive(std.Json)
 struct BranchAccount { branch: str, account: str }
@@ -62,6 +69,7 @@ fn row(t: core.domain.Transaction) -> Row {
         state: state_number(t.state)
         reason: t.reason.clone()
         created_at: t.created_at.ns
+        ledger_ref: adapters.ledger.reference(t.id)
     }
 }
 

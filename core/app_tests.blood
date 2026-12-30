@@ -1,6 +1,6 @@
 namespace core.app
 
-bundle Memory = { LedgerMem, TransactionsMem, DictMem, IdempotencyMem, SentLogMem, SpiMem, std.sys.Clock.Live, std.sys.Random.Live }
+bundle Memory = { FeedMem, LedgerMem, TransactionsMem, DictMem, IdempotencyMem, SentLogMem, SpiMem, std.sys.Clock.Live, std.sys.Random.Live }
 
 priv fn fund(account: u64, amount: u64) needs { core.ports.Ledger } fails { core.ports.Unavailable } {
     let _ = core.ports.Ledger.transfer([core.ports.Posting { id: "deposit$account", debit: core.ports.PI_ACCOUNT, credit: account, amount }])?
@@ -10,7 +10,11 @@ priv fn available(account: u64) -> u64 needs { core.ports.Ledger } fails { core.
     (core.ports.Ledger.balance(account)? ?? core.ports.Balance { available: 0, pending_debit: 0, pending_credit: 0 }).available
 }
 
-priv fn state(id: str) -> core.domain.Transaction needs { core.ports.Transactions } fails { core.ports.Unavailable } {
+/// Delivers to the database what the ledger did since the last time.
+priv fn deliver() needs { Feed, core.ports.Transactions } fails { core.ports.Unavailable } { core.ports.Transactions.apply(Feed.drain())? }
+
+priv fn state(id: str) -> core.domain.Transaction needs { Feed, core.ports.Transactions } fails { core.ports.Unavailable } {
+    deliver()?
     core.ports.Transactions.fetch([id.clone()])?[0].clone()
 }
 
@@ -40,6 +44,21 @@ test "an outgoing Pix reserves, sends and debits only on confirmation" {
         complete([settled(t.id)])?
         complete([settled(t.id), rejected(t.id, "AB03")])?
         assert available(1)? == 400 && state(t.id)?.state == .Settled
+    }
+}
+
+test "states only change once the ledger reports the movement" {
+    provide { Memory } {
+        fund(1, 100)?
+        let t = request_pix(OURS, Request { account: 1, amount: 100, key: "bia@other" }, "k")?
+        process_outgoing([t.id.clone()])?
+        assert core.ports.Transactions.fetch([t.id.clone()])?[0].state == .Created
+        let reserved = Feed.drain()
+        complete([settled(t.id)])?
+        assert core.ports.Transactions.fetch([t.id.clone()])?[0].state == .Created
+        deliver()?
+        core.ports.Transactions.apply(reserved)?
+        assert state(t.id)?.state == .Settled
     }
 }
 
@@ -87,6 +106,7 @@ test "a Pix between our own customers settles without the SPI" {
         process_outgoing([t.id.clone()])?
         assert available(1)? == 30 && available(2)? == 70
         assert state(t.id)?.state == .Settled && SentLog.drain().is_empty()
+        deliver()?
         let d = request_refund(OURS, t.id, 70, "d")?
         process_outgoing([d.id.clone()])?
         assert available(1)? == 100 && available(2)? == 0
@@ -124,12 +144,15 @@ test "partial refunds never exceed the original amount" {
         receive([arrival("E1", "1", 100)])?
         assert try_refund("E1", 10, "early") is .None
         complete([settled("E1")])?
+        assert try_refund("E1", 10, "before the ledger event") is .None
+        deliver()?
         let a = request_refund(OURS, "E1", 60, "a")?
         assert request_refund(OURS, "E1", 60, "a")?.id == a.id
         assert try_refund("E1", 41, "b") is .None
         process_outgoing([a.id.clone()])?
         assert available(1)? == 40
         complete([rejected(a.id, "ED05")])?
+        deliver()?
         let c = request_refund(OURS, "E1", 100, "c")?
         process_outgoing([c.id.clone()])?
         complete([settled(c.id)])?
@@ -176,6 +199,7 @@ test "resending an incoming Pix redoes the reservation before accepting" {
         assert resend([x.id.clone(), "nothing"])? == [x.id.clone()]
         complete([settled(x.id)])?
         assert available(1)? == 50 && state(x.id)?.state == .Settled
+        deliver()?
         assert resend([x.id.clone()])?.is_empty()
     }
 }

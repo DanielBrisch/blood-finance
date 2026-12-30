@@ -1,4 +1,4 @@
-/// Usage: loadgen setup [accounts] | load <outgoing|incoming|internal|mixed> [seconds] [tasks] [Pix per second] | check [seconds] | purge-queues
+/// Usage: loadgen setup [accounts] | load <outgoing|incoming|internal|mixed> [seconds] [tasks] [Pix per second] | check [seconds] | declare-queues | purge-queues
 namespace loadgen
 
 priv const MEASURE: str = "WITH t AS (SELECT direction, state, extract(epoch FROM received_at) AS a, extract(epoch FROM final_at) AS b FROM transactions WHERE received_at >= to_timestamp($1::float8)), r AS (SELECT CASE direction WHEN 0 THEN 'outgoing' WHEN 1 THEN 'incoming' ELSE 'internal' END AS kind, count(*) FILTER (WHERE state = 2) AS settled, count(*) FILTER (WHERE state = 3) AS rejected, count(*) FILTER (WHERE state < 2) AS unsettled, round(count(*) FILTER (WHERE state = 2) / nullif(max(b) - min(a), 0)::numeric) AS pix_per_second, round(1000 * percentile_cont(0.5) WITHIN GROUP (ORDER BY b - a)) AS p50_ms, round(1000 * percentile_cont(0.95) WITHIN GROUP (ORDER BY b - a)) AS p95_ms, round(1000 * percentile_cont(0.99) WITHIN GROUP (ORDER BY b - a)) AS p99_ms FROM t GROUP BY direction), g AS (SELECT count(*) FILTER (WHERE state = 2) AS settled, round(count(*) FILTER (WHERE state = 2) / nullif(max(b) - min(a), 0)::numeric) AS pix_per_second FROM t) SELECT coalesce((SELECT string_agg(row_to_json(r)::text, E'\\n' ORDER BY kind) FROM r), '') || E'\\ntotal ' || (SELECT row_to_json(g)::text FROM g)"
@@ -12,6 +12,10 @@ pub fn main() fails { pg.Error, tigerbeetle.Error, core.ports.Unavailable, std.s
             adapters.queue.purge(c.rabbitmq_url) ?? std.sys.Stdio.eprintln("RabbitMQ did not respond")
             return
         }
+        if argument(args, 0) == "declare-queues" {
+            adapters.queue.declare(c.rabbitmq_url) ?? fail core.ports.Unavailable { resource: "rabbitmq" }
+            return
+        }
         let database = adapters.postgres.Pool.open(c.postgres_url, 1)?
         defer database.close()
         let tb = tigerbeetle.Client.open(0, c.tigerbeetle)?
@@ -19,6 +23,7 @@ pub fn main() fails { pg.Error, tigerbeetle.Error, core.ports.Unavailable, std.s
         match argument(args, 0) {
             "setup" => {
                 setup(database, tb, c.ispb, others, number(args, 1, 1_000))?
+                wait_funding(database)?
                 std.sys.Stdio.write_out("accounts ready\n")?
             }
             "load" => {
@@ -47,6 +52,15 @@ pub fn main() fails { pg.Error, tigerbeetle.Error, core.ports.Unavailable, std.s
 priv fn argument(args: [str], i: u64) -> str { if i < args.len { args[i].clone() } else { "" } }
 
 priv fn number(args: [str], i: u64, fallback: u64) -> u64 { std.num.parse_u64(argument(args, i)) ?? fallback }
+
+/// The opening balances also reach the database through the ledger events.
+priv fn wait_funding(database: adapters.postgres.Pool) needs { adapters.postgres.Io } fails { core.ports.Unavailable } {
+    for _ in 0..150 {
+        if database.text("SELECT count(*) FROM accounts a WHERE funding > 0 AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.account = a.id)", [])? == "0" { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+    }
+    fail core.ports.Unavailable { resource: "ledger events" }
+}
 
 /// Waits for unsettled transactions to finish. Returns how many are left.
 priv fn wait_settled(database: adapters.postgres.Pool, seconds: u64) -> str needs { adapters.postgres.Io } fails { core.ports.Unavailable } {

@@ -2,12 +2,12 @@
 namespace adapters.books
 
 @derive(std.Json)
-struct Sum { account: u64, balance: i64 }
+struct Sum { account: u64, balance: i64, recorded: i64 }
 
 @derive(std.Json)
 struct PiAccount { balance: i64, pending_debit: u64 }
 
-priv const EXPECTED: str = "WITH m AS (SELECT account, CASE direction WHEN 1 THEN amount ELSE -amount END AS v FROM transactions WHERE state = 2 UNION ALL SELECT counter_account, amount FROM transactions WHERE state = 2 AND direction = 2 UNION ALL SELECT id, funding FROM accounts), s AS (SELECT account, sum(v)::bigint AS balance FROM m GROUP BY account) SELECT coalesce(json_agg(s), '[]') FROM s"
+priv const EXPECTED: str = "WITH m AS (SELECT account, CASE direction WHEN 1 THEN amount ELSE -amount END AS v FROM transactions WHERE state = 2 UNION ALL SELECT counter_account, amount FROM transactions WHERE state = 2 AND direction = 2 UNION ALL SELECT id, funding FROM accounts), s AS (SELECT account, sum(v)::bigint AS balance FROM m GROUP BY account), e AS (SELECT account, sum(amount)::bigint AS recorded FROM entries GROUP BY account) SELECT coalesce(json_agg(r), '[]') FROM (SELECT s.account, s.balance, coalesce(e.recorded, 0) AS recorded FROM s LEFT JOIN e USING (account)) r"
 priv const BATCH: u64 = 1_000
 
 pub layer adapters.books.Live(database: adapters.postgres.Pool, tb: tigerbeetle.Client, spi_url: str, ispb: str): core.reconciliation.Books
@@ -23,7 +23,7 @@ pub layer adapters.books.Live(database: adapters.postgres.Pool, tb: tigerbeetle.
 
     fn expectations() -> Vec<core.reconciliation.Expected> fails { core.ports.Unavailable } {
         let sums = std.json.decode<Vec<Sum>>(database.text(EXPECTED, [])?) ?? fail core.ports.Unavailable { resource: "postgres" }
-        sums.map({ s => core.reconciliation.Expected { account: s.account, balance: s.balance } })
+        sums.map({ s => core.reconciliation.Expected { account: s.account, balance: s.balance, recorded: s.recorded } })
     }
 
     fn positions(accounts: [u64]) -> Vec<Option<core.reconciliation.Position>> fails { core.ports.Unavailable } {

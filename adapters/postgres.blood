@@ -135,6 +135,8 @@ priv fn read<T: std.Json>(text: str) -> T fails { core.ports.Unavailable } {
 priv const FETCH: str = "SELECT coalesce(json_agg(row_to_json(t)), '[]') FROM (SELECT id, original_id, kind, direction, account, counter_account, amount, refunded, payer, payee, key, state, reason, created_at FROM transactions WHERE id IN (SELECT json_array_elements_text($1::json))) t"
 priv const ACCOUNTS: str = "SELECT coalesce(json_agg(c), '[]') FROM accounts c JOIN json_to_recordset($1::json) AS x(branch text, account text) USING (branch, account)"
 
+priv const STATEMENT: str = "SELECT coalesce(json_agg(e), '[]') FROM (SELECT seq, transaction_id, amount, balance FROM entries WHERE account = $1::bigint ORDER BY seq DESC LIMIT 100) e"
+
 priv fn fetch_rows(p: Pool, ids: [str]) -> Vec<core.domain.Transaction> needs { Io } fails { core.ports.Unavailable } {
     let found = read<Vec<Row>>(p.text(FETCH, [pg.Param.text(std.json.encode(ids.to_vec()))])?)?
     found.map({ l => transaction(l) })
@@ -167,6 +169,22 @@ pub layer adapters.postgres.Transactions(pool: Pool, ispb: str): core.ports.Tran
     fn advance(xs: [core.ports.Change]) fails { core.ports.Unavailable } {
         let data = xs.to_vec().map({ m => Advance { id: m.id.clone(), state: state_number(m.state), reason: m.reason.clone() } })
         let _ = pool.text("SELECT advance_transactions($1::json)", [pg.Param.text(std.json.encode(data))])?
+    }
+
+    fn apply(xs: [core.ports.Movement]) fails { core.ports.Unavailable } {
+        let data = xs.to_vec().map({ m =>
+            Moved {
+                seq: m.sequence, ref: m.reference.clone(), reason: m.reason.clone(), debit: m.debit, credit: m.credit, amount: m.amount
+                state: state_number(match m.stage { .Reserved => .Pending, .Posted => .Settled, .Voided => .Rejected })
+                debit_balance: m.debit_balance, credit_balance: m.credit_balance
+            }
+        })
+        let _ = pool.text("SELECT apply_movements($1::json)", [pg.Param.text(std.json.encode(data))])?
+    }
+
+    fn statement(account: u64) -> Vec<core.ports.Entry> fails { core.ports.Unavailable } {
+        let found = read<Vec<Line>>(pool.text(STATEMENT, [pg.Param.text("$account")])?)?
+        found.map({ l => core.ports.Entry { sequence: l.seq, transaction: l.transaction_id.clone(), amount: l.amount, balance: l.balance } })
     }
 
     fn account(id: u64) -> Option<core.domain.Account> fails { core.ports.Unavailable } {

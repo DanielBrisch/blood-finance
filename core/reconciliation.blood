@@ -1,9 +1,9 @@
 /// Reconciliation: the database, the PSP ledger and the PI account at the SPI must tell the same story.
 namespace core.reconciliation
 
-/// The balance that the sum of settled transactions predicts for an account.
+/// The balance that the sum of settled transactions predicts for an account, and the one its entries add up to.
 @derive(Copy, Eq, Show)
-pub struct Expected { pub account: u64, pub balance: i64 }
+pub struct Expected { pub account: u64, pub balance: i64, pub recorded: i64 }
 
 /// Posted balance and the total still reserved, incoming or outgoing.
 @derive(Copy, Eq, Show)
@@ -21,7 +21,7 @@ pub shareable service Books {
 
 /// A reserved amount only counts as an error when no unsettled transaction explains it.
 @derive(Copy, Eq, Show)
-pub struct Mismatch { pub account: u64, pub expected: i64, pub balance: i64, pub reserved: u64 }
+pub struct Mismatch { pub account: u64, pub expected: i64, pub recorded: i64, pub balance: i64, pub reserved: u64 }
 
 @derive(Eq, Show)
 pub struct Report {
@@ -52,7 +52,7 @@ pub fn reconcile() -> Report needs { Books } fails { core.ports.Unavailable } {
     for e in expectations {
         let p = positions[i] ?? Position { balance: 0, reserved: 0 }
         customers = customers + p.balance
-        if p.balance != e.balance || (unsettled == 0 && p.reserved > 0) { mismatches.push(Mismatch { account: e.account, expected: e.balance, balance: p.balance, reserved: p.reserved }) }
+        if p.balance != e.balance || p.balance != e.recorded || (unsettled == 0 && p.reserved > 0) { mismatches.push(Mismatch { account: e.account, expected: e.balance, recorded: e.recorded, balance: p.balance, reserved: p.reserved }) }
         i = i + 1
     }
     // In the PSP ledger the PI account is the customers' counterpart, with the sign flipped.

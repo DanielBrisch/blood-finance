@@ -5,7 +5,7 @@ pub fn main() fails { pg.Error, tigerbeetle.Error } {
     provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.local_client()) } {
         let c = adapters.Config.from_env()
         let concurrency = adapters.number("WORKER_CONCURRENCY", 2)
-        let database = adapters.postgres.Pool.open(c.postgres_url, concurrency * 2)?
+        let database = adapters.postgres.Pool.open(c.postgres_url, concurrency * 2 + 1)?
         defer database.close()
         let tb = tigerbeetle.Client.open(0, c.tigerbeetle)?
         defer tb.close()
@@ -14,6 +14,7 @@ pub fn main() fails { pg.Error, tigerbeetle.Error } {
             scope {
                 let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 tasks.push_linear(fork { adapters.queue.relay_outbox(c.postgres_url, c.rabbitmq_url) })
+                tasks.push_linear(fork { adapters.queue.process_movements(c.rabbitmq_url) })
                 for _ in 0..concurrency {
                     tasks.push_linear(fork { adapters.queue.process_outgoing(c.rabbitmq_url) })
                     tasks.push_linear(fork { adapters.queue.process_incoming(c.rabbitmq_url) })

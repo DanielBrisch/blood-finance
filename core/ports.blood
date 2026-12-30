@@ -15,7 +15,7 @@ pub struct Posting { pub id: str, pub debit: u64, pub credit: u64, pub amount: u
 pub enum Reservation { Done, InsufficientFunds, Refused }
 
 @derive(Eq, Show)
-pub struct Outcome { pub id: str, pub post: bool }
+pub struct Outcome { pub id: str, pub post: bool, pub reason: str = "" }
 
 @derive(Copy, Eq, Show)
 pub enum Effect {
@@ -29,6 +29,30 @@ pub enum Effect {
 
 @derive(Copy, Eq, Show)
 pub struct Balance { pub available: u64, pub pending_debit: u64, pub pending_credit: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Reserved, Posted, Voided }
+
+/// Something the ledger already did, as it reports it afterwards.
+@derive(Eq, Show)
+pub struct Movement {
+    /// Unique, in the order the ledger moved the money.
+    pub sequence: u64
+    /// How the ledger names the transaction.
+    pub reference: str
+    pub stage: Stage
+    pub debit: u64
+    pub credit: u64
+    pub amount: u64
+    /// Posted balances right after this movement.
+    pub debit_balance: i64
+    pub credit_balance: i64
+    pub reason: str = ""
+}
+
+/// One line of an account statement. Money leaving the account is negative.
+@derive(Eq, Show)
+pub struct Entry { pub sequence: u64, pub transaction: str, pub amount: i64, pub balance: i64 }
 
 /// Owner of the money. Operations are idempotent by transaction id.
 pub shareable service Ledger {
@@ -59,7 +83,12 @@ pub shareable service Transactions {
     /// Stores what arrived from the SPI and returns what is stored, which may be from an earlier delivery.
     fn record(xs: [core.domain.Transaction]) -> Vec<core.domain.Transaction> fails { Unavailable }
     /// Moves the state forward, never back. A rejected refund releases the original's `refunded`.
+    /// Only for what never moved money; the rest comes through `apply`.
     fn advance(xs: [Change]) fails { Unavailable }
+    /// Stores what the ledger moved: states and account entries. Repeated movements change nothing.
+    fn apply(xs: [Movement]) fails { Unavailable }
+    /// The latest entries of an account, newest first.
+    fn statement(account: u64) -> Vec<Entry> fails { Unavailable }
     fn account(id: u64) -> Option<core.domain.Account> fails { Unavailable }
     /// One answer per party, in the same order.
     fn accounts(parties: [core.domain.Party]) -> Vec<Option<core.domain.Account>> fails { Unavailable }

@@ -10,6 +10,9 @@ pub const CUSTOMER_CODE: u16 = 1
 pub const PI_CODE: u16 = 2
 
 priv const MAX_BATCH: u64 = 1_000
+priv const LOW: u64 = 0xFFFF_FFFF
+/// Above this, one more digit would not fit in 128 bits.
+priv const MAX_HIGH: u64 = 1_844_674_407_370_955_160
 
 pub fn account_id(account: u64) -> tigerbeetle.U128 { tigerbeetle.U128 { lo: account, hi: PSP_LEDGER.to_u64() } }
 
@@ -31,6 +34,54 @@ pub fn transfer_id(phase: str, id: str) -> tigerbeetle.U128 {
     }
     // Zero and the maximum are invalid in TigerBeetle; clearing one bit and setting another avoids both.
     tigerbeetle.U128 { lo: lo | 1, hi: hi & 0x7FFF_FFFF_FFFF_FFFF }
+}
+
+/// How the ledger events name a transaction: the id of its reservation, in decimal.
+pub fn reference(id: str) -> str {
+    let n = transfer_id("reservation", id)
+    let limbs: Vec<u64> = [n.hi >> 32, n.hi & LOW, n.lo >> 32, n.lo & LOW]
+    let digits: Vec<u8> = []
+    while limbs.find_index({ l => l > 0 }).is_some() {
+        let rest: u64 = 0
+        for i in 0..4 {
+            let value = (rest << 32) | limbs[i]
+            limbs[i] = value / 10
+            rest = value % 10
+        }
+        digits.push(48 + rest.to_u8())
+    }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits)
+}
+
+/// Reads a 128-bit id written in decimal.
+pub fn parse_id(decimal: str) -> Option<tigerbeetle.U128> {
+    if decimal.is_empty() || decimal.len() > 39 { return .None }
+    let n = tigerbeetle.U128 { lo: 0 }
+    for b in std.bytes.of_str(decimal) {
+        if b < 48 || b > 57 || n.hi > MAX_HIGH { return .None }
+        let low = (n.lo & LOW) * 10 + (b - 48).to_u64()
+        let high = (n.lo >> 32) * 10 + (low >> 32)
+        n = tigerbeetle.U128 { lo: (high << 32) | (low & LOW), hi: n.hi * 10 + (high >> 32) }
+    }
+    .Some(n)
+}
+
+/// The rejection code travels inside the void itself. SPI codes have up to 4 characters.
+priv fn pack_reason(reason: str) -> u32 {
+    if reason.len() > 4 { return 0 }
+    let n: u32 = 0
+    for b in std.bytes.of_str(reason) { n = (n << 8) | b.to_u32() }
+    n
+}
+
+pub fn unpack_reason(packed: u64) -> str {
+    let out: Vec<u8> = []
+    for shift in [24u64, 16, 8, 0] {
+        let b = (packed >> shift) & 0xFF
+        if b > 0 { out.push(b.to_u8()) }
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 /// Sends in batches that fit the server limit.
@@ -82,6 +133,7 @@ pub fn complete(c: tigerbeetle.Client, phase: str, xs: [core.ports.Outcome]) -> 
             id: new_id()?
             pending_id: transfer_id(phase, x.id)
             amount: if x.post { tigerbeetle.AMOUNT_MAX } else { tigerbeetle.U128 { lo: 0 } }
+            user_data_32: if x.post { 0 } else { pack_reason(x.reason) }
             flags: if x.post { tigerbeetle.POST_PENDING } else { tigerbeetle.VOID_PENDING }
         })
     }

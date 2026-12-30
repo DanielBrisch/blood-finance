@@ -8,6 +8,15 @@ pub const INCOMING: str = "spi.in"
 /// Messages we could not read, kept for analysis.
 pub const INVALID: str = "spi.invalid"
 
+/// What TigerBeetle did, published by its CDC. The exchange carries both ledgers; this queue only takes ours.
+pub const MOVEMENTS: str = "ledger.events"
+pub const MOVEMENTS_INVALID: str = "ledger.invalid"
+/// The CDC stops when an event has no queue, so the simulated SPI's go to one that keeps nothing.
+priv const SPI_MOVEMENTS: str = "ledger.spi"
+priv const LEDGER_EXCHANGE: str = "ledger"
+/// Where the CDC keeps the last event it published.
+priv const CDC_PROGRESS: str = "tigerbeetle.internal.progress.0"
+
 pub bundle Io = { adapters.postgres.Io, std.sys.Fs }
 
 priv const WAIT_MS: u64 = 500
@@ -27,7 +36,22 @@ priv fn open(url: str) -> (amqp.Connection, amqp.Channel) needs { Io } fails { a
     channel.queue_declare(INVALID, amqp.QueueDeclareOptions { durable: true })?
     let arguments = amqp.Table.new().with("x-dead-letter-exchange", "").with("x-dead-letter-routing-key", INVALID)
     channel.queue_declare(INCOMING, amqp.QueueDeclareOptions { durable: true, arguments })?
+    let dead = amqp.Table.new().with("x-dead-letter-exchange", "").with("x-dead-letter-routing-key", MOVEMENTS_INVALID)
+    channel.queue_declare(MOVEMENTS_INVALID, amqp.QueueDeclareOptions { durable: true })?
+    channel.queue_declare(MOVEMENTS, amqp.QueueDeclareOptions { durable: true, arguments: dead })?
+    channel.exchange_declare(LEDGER_EXCHANGE, "headers")?
+    channel.queue_declare(SPI_MOVEMENTS, amqp.QueueDeclareOptions { durable: true, arguments: amqp.Table.new().with("x-message-ttl", 0i64) })?
+    for (queue, ledger) in [(MOVEMENTS, adapters.ledger.PSP_LEDGER), (SPI_MOVEMENTS, adapters.ledger.SPI_LEDGER)] {
+        channel.queue_bind(queue, LEDGER_EXCHANGE, "", amqp.Table.new().with("x-match", "all").with("ledger", ledger.to_i64()))?
+    }
     (connection, channel)
+}
+
+/// Creates the queues. The CDC must not publish before they exist, or its events would go nowhere.
+pub fn declare(url: str) needs { Io } fails { amqp.Error } {
+    let (connection, channel) = open(url)?
+    channel.close()
+    connection.close()
 }
 
 priv fn publish(channel: amqp.Channel, queue: str, body: [u8]) needs { Io } fails { amqp.Error } {
@@ -39,7 +63,8 @@ pub fn purge(url: str) needs { Io } fails { amqp.Error } {
     let (connection, channel) = open(url)?
     defer connection.close()
     defer channel.close()
-    for queue in [OUTGOING, INCOMING, INVALID] { let _ = channel.queue_purge(queue)? }
+    for queue in [OUTGOING, INCOMING, INVALID, MOVEMENTS, MOVEMENTS_INVALID] { let _ = channel.queue_purge(queue)? }
+    let _ = channel.queue_delete(CDC_PROGRESS)?
 }
 
 /// Publishes the outbox ids. A row only leaves the database after the queue confirms it.
@@ -144,6 +169,28 @@ pub fn process_outgoing(url: str) needs { Io, CorePorts } {
 /// Consumer of `spi.in`.
 pub fn process_incoming(url: str) needs { Io, CorePorts } {
     provide { IncomingWork } { consume(url, INCOMING, 100) }
+}
+
+/// Consumer of `ledger.events`: the only path from a movement to the database.
+pub fn process_movements(url: str) needs { Io, core.ports.Transactions } {
+    provide { MovementWork } { consume(url, MOVEMENTS, 1_000) }
+}
+
+layer MovementWork: Work needs { core.ports.Transactions } {
+    fn run(batch: [amqp.Delivery]) -> Vec<u64> fails { core.ports.Unavailable } {
+        let movements: Vec<core.ports.Movement> = []
+        let invalid: Vec<u64> = []
+        let i: u64 = 0
+        for m in batch {
+            match adapters.cdc.movement(m.body) {
+                .Some(x) => movements.push(x),
+                .None => invalid.push(i),
+            }
+            i = i + 1
+        }
+        if !movements.is_empty() { core.ports.Transactions.apply(movements)? }
+        invalid
+    }
 }
 
 layer OutgoingWork: Work needs { CorePorts } {

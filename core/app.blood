@@ -120,6 +120,7 @@ pub fn request_refund(ispb: str, original_id: str, amount: u64, idempotency_key:
 }
 
 /// Reserves the amount of outgoing transactions and sends them to the SPI. Internal ones settle right here.
+/// The new states reach the database through the ledger's own events, never from here.
 pub fn process_outgoing(ids: [str]) needs { core.ports.Transactions, core.ports.Ledger, core.ports.Spi } fails { core.ports.Unavailable } {
     let internals: Vec<core.domain.Transaction> = []
     let externals: Vec<core.domain.Transaction> = []
@@ -137,7 +138,7 @@ pub fn process_outgoing(ids: [str]) needs { core.ports.Transactions, core.ports.
         let rs = core.ports.Ledger.transfer(internals.map({ t => posting(t, t.counter_account) }))?
         let i: u64 = 0
         for t in internals {
-            changes.push(decide(t.id, rs[i], .Settled))
+            if rs[i] != .Done { changes.push(refuse(t.id, rs[i])) }
             i = i + 1
         }
     }
@@ -145,12 +146,10 @@ pub fn process_outgoing(ids: [str]) needs { core.ports.Transactions, core.ports.
         let rs = core.ports.Ledger.reserve(externals.map({ t => posting(t, core.ports.PI_ACCOUNT) }))?
         let i: u64 = 0
         for t in move externals {
-            changes.push(decide(t.id, rs[i], .Pending))
-            if rs[i] == .Done { submissions.push(.Transaction(t)) }
+            if rs[i] == .Done { submissions.push(.Transaction(t)) } else { changes.push(refuse(t.id, rs[i])) }
             i = i + 1
         }
     }
-    // The state comes before the send: the SPI's answer must not reach a transaction still `Created`.
     if !changes.is_empty() { core.ports.Transactions.advance(changes)? }
     if !submissions.is_empty() { core.ports.Spi.send(submissions)? }
 }
@@ -159,12 +158,9 @@ priv fn posting(t: core.domain.Transaction, credit: u64) -> core.ports.Posting {
     core.ports.Posting { id: t.id.clone(), debit: t.account, credit, amount: t.amount }
 }
 
-priv fn decide(id: str, r: core.ports.Reservation, done: core.domain.State) -> core.ports.Change {
-    match r {
-        .Done => core.ports.Change { id: id.clone(), state: done },
-        .InsufficientFunds => core.ports.Change { id: id.clone(), state: .Rejected, reason: core.domain.INSUFFICIENT_FUNDS.clone() },
-        .Refused => core.ports.Change { id: id.clone(), state: .Rejected, reason: core.domain.GENERIC_ERROR.clone() },
-    }
+priv fn refuse(id: str, r: core.ports.Reservation) -> core.ports.Change {
+    let reason = if r == .InsufficientFunds { core.domain.INSUFFICIENT_FUNDS.clone() } else { core.domain.GENERIC_ERROR.clone() }
+    core.ports.Change { id: id.clone(), state: .Rejected, reason }
 }
 
 /// Handles orders and refunds arriving from the SPI: validates, credits provisionally and answers.
@@ -194,9 +190,8 @@ pub fn receive(xs: [core.domain.Transaction])
         let reason = t.reason.clone()
         if t.state != .Rejected {
             if reservations[i] != .Done { reason = core.domain.GENERIC_ERROR.clone() }
-            if t.state == .Created {
-                let state = if reason.is_empty() { core.domain.State.Pending } else { core.domain.State.Rejected }
-                changes.push(core.ports.Change { id: t.id.clone(), state, reason: reason.clone() })
+            if t.state == .Created && !reason.is_empty() {
+                changes.push(core.ports.Change { id: t.id.clone(), state: .Rejected, reason: reason.clone() })
             }
             i = i + 1
         }
@@ -224,7 +219,8 @@ priv fn evaluate(xs: [core.domain.Transaction]) -> Vec<core.domain.Transaction>
             t.reason = core.domain.credit_refusal(accounts[i], t.payee.document)
             t.account = accounts[i].clone().map({ move c => c.id }) ?? 0
             i = i + 1
-        } else if paid.find_index({ p => p.id == t.original_id && p.direction == .Outgoing && p.state == .Settled }) is .Some(j) {
+        } else if paid.find_index({ p => p.id == t.original_id && p.direction == .Outgoing && p.state != .Rejected }) is .Some(j) {
+            // The SPI only refunds what it settled, even if our database has not heard from the ledger yet.
             // The amount limit is checked by `record`, together with the write.
             t.account = paid[j].account
             t.payee = paid[j].payer.clone()
@@ -246,13 +242,14 @@ pub fn complete(xs: [core.ports.Change]) needs { core.ports.Transactions, core.p
     }
     if final_changes.is_empty() { return }
     let effects = core.ports.Ledger.complete(final_changes.map({ x =>
-        core.ports.Outcome { id: x.id.clone(), post: x.state == .Settled }
+        core.ports.Outcome { id: x.id.clone(), post: x.state == .Settled, reason: x.reason.clone() }
     }))?
     let changes: Vec<core.ports.Change> = []
     let i: u64 = 0
     for x in final_changes {
-        // The SPI also rejects what we never reserved. A contradiction is left for reconciliation.
-        if effects[i] == .Applied || (effects[i] == .NoReservation && x.state == .Rejected) { changes.push(x.clone()) }
+        // The SPI also rejects what we never reserved, and then the ledger has nothing to report.
+        // A contradiction is left for reconciliation.
+        if effects[i] == .NoReservation && x.state == .Rejected { changes.push(x.clone()) }
         i = i + 1
     }
     if !changes.is_empty() { core.ports.Transactions.advance(changes)? }

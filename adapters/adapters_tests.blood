@@ -51,6 +51,46 @@ test "Postgres stores, deduplicates and only moves states forward" {
     }
 }
 
+test "Postgres stores ledger movements once, in any order" {
+    provide { Rede } {
+        let c = Config.from_env()
+        let pool = adapters.postgres.Pool.open(c.postgres_url, 1)?
+        defer pool.close()
+        provide { adapters.postgres.Transactions(pool, OURS) } {
+            let n = new()?
+            let a = pix("M$n", .Outgoing, n, 100)
+            let b = pix("V$n", .Outgoing, n, 5)
+            assert core.ports.Transactions.create(a, "m$n")? == .Fresh && core.ports.Transactions.create(b, "v$n")? == .Fresh
+            let _ = pool.text("DELETE FROM outbox WHERE id IN ($1, $2)", [pg.Param.text(a.id), pg.Param.text(b.id)])?
+            let reserved = core.ports.Movement { sequence: n, reference: adapters.ledger.reference(a.id), stage: .Reserved, debit: n, credit: n + 1, amount: 100, debit_balance: 0, credit_balance: 0 }
+            let posted = core.ports.Movement { sequence: n + 1, stage: .Posted, debit_balance: -100, credit_balance: 100, ..reserved.clone() }
+            let voided = core.ports.Movement { sequence: n + 2, reference: adapters.ledger.reference(b.id), stage: .Voided, amount: 5, reason: "AC03", ..reserved.clone() }
+            core.ports.Transactions.apply([reserved.clone()])?
+            assert core.ports.Transactions.fetch([a.id.clone()])?[0].state == .Pending
+            core.ports.Transactions.apply([voided, posted.clone(), posted.clone(), reserved])?
+            core.ports.Transactions.apply([posted])?
+            assert core.ports.Transactions.fetch([a.id.clone()])?[0].state == .Settled
+            assert core.ports.Transactions.fetch([b.id.clone()])?[0].reason == "AC03"
+            assert core.ports.Transactions.statement(n)? == [core.ports.Entry { sequence: n + 1, transaction: a.id.clone(), amount: -100, balance: -100 }]
+            assert core.ports.Transactions.statement(n + 1)?.len() == 1
+        }
+    }
+}
+
+test "ledger events are read as TigerBeetle writes them" {
+    let id = adapters.ledger.reference("E1")
+    let n = adapters.ledger.transfer_id("reservation", "E1")
+    let back = adapters.ledger.parse_id(id) ?? tigerbeetle.U128 { lo: 0 }
+    assert back.lo == n.lo && back.hi == n.hi
+    assert adapters.ledger.parse_id("340282366920938463463374607431768211456").is_none() && adapters.ledger.parse_id("1x").is_none()
+    let event = "{\"timestamp\":\"1745328372758695656\",\"type\":\"two_phase_voided\",\"ledger\":1,\"transfer\":{\"id\":9,\"amount\":70,\"pending_id\":\"$id\",\"user_data_32\":1094922291},\"debit_account\":{\"id\":\"18446744073709551623\",\"debits_posted\":30,\"credits_posted\":100},\"credit_account\":{\"id\":\"18446744073709551616\",\"debits_posted\":\"9007199254740993\",\"credits_posted\":1}}"
+    assert adapters.cdc.movement(std.bytes.of_str(event)) == .Some(core.ports.Movement {
+        sequence: 1_745_328_372_758_695_656, reference: id, stage: .Voided, debit: 7, credit: 0, amount: 70
+        debit_balance: 70, credit_balance: -9_007_199_254_740_992, reason: "AC03"
+    })
+    assert adapters.cdc.movement(std.bytes.of_str("{\"type\":\"other\"}")).is_none()
+}
+
 test "Postgres never lets concurrent refunds exceed the original" {
     provide { Rede, std.tasks.PoolTasks } {
         let c = Config.from_env()
