@@ -1,0 +1,87 @@
+namespace iso20022
+
+pub fn Message.to_xml(m: Message) -> str {
+    let o = std.bytes.Bytes.with_capacity(1_024 + m.operations() * 1_400)
+    let kind = match m.body { .Orders(_) => "pacs.008", .Refunds(_) => "pacs.004", .Statuses(_) => "pacs.002" }
+    let version = match m.body { .Orders(_) => "1.16", .Refunds(_) => "1.5", .Statuses(_) => "1.18" }
+    let c = m.header
+    let date = format_date(c.created_at)
+    o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?><Envelope xmlns=\"https://www.bcb.gov.br/pi/$kind/$version\"><AppHdr>")
+    o.push_str("<Fr><FIId><FinInstnId><Othr><Id>${c.sender}</Id></Othr></FinInstnId></FIId></Fr>")
+    o.push_str("<To><FIId><FinInstnId><Othr><Id>${c.receiver}</Id></Othr></FinInstnId></FIId></To>")
+    o.push_str("<BizMsgIdr>${c.id}</BizMsgIdr><MsgDefIdr>$kind.spi.$version</MsgDefIdr><CreDt>$date</CreDt><Sgntr/></AppHdr><Document>")
+    let group = "<GrpHdr><MsgId>${c.id}</MsgId><CreDtTm>$date</CreDtTm>"
+    match m.body {
+        .Orders(xs) => {
+            o.push_str("<FIToFICstmrCdtTrf>$group<NbOfTxs>${xs.len()}</NbOfTxs><SttlmInf><SttlmMtd>CLRG</SttlmMtd></SttlmInf>")
+            o.push_str("<PmtTpInf><InstrPrty>HIGH</InstrPrty><SvcLvl><Prtry>PAGPRI</Prtry></SvcLvl></PmtTpInf></GrpHdr>")
+            for x in xs { order(mut o, x) }
+            o.push_str("</FIToFICstmrCdtTrf>")
+        }
+        .Refunds(xs) => {
+            o.push_str("<PmtRtr>$group<NbOfTxs>${xs.len()}</NbOfTxs><SttlmInf><SttlmMtd>CLRG</SttlmMtd></SttlmInf></GrpHdr>")
+            for x in xs { refund(mut o, x) }
+            o.push_str("</PmtRtr>")
+        }
+        .Statuses(xs) => {
+            o.push_str("<FIToFIPmtStsRpt>$group</GrpHdr>")
+            for x in xs { status(mut o, x, date) }
+            o.push_str("</FIToFIPmtStsRpt>")
+        }
+    }
+    o.push_str("</Document></Envelope>")
+    o.to_str() ?? ""
+}
+
+priv fn order(mut o: std.bytes.Bytes, x: Order) {
+    let method = if x.key.is_empty() { "MANU" } else { "DICT" }
+    o.push_str("<CdtTrfTxInf><PmtId><EndToEndId>${x.id}</EndToEndId></PmtId>")
+    o.push_str("<IntrBkSttlmAmt Ccy=\"BRL\">${format_amount(x.amount)}</IntrBkSttlmAmt><AccptncDtTm>${format_date(x.accepted_at)}</AccptncDtTm>")
+    o.push_str("<ChrgBr>SLEV</ChrgBr><MndtRltdInf><Tp><LclInstrm><Prtry>$method</Prtry></LclInstrm></Tp></MndtRltdInf><Dbtr><Nm>")
+    xml.escape_text(mut o, x.payer.name)
+    o.push_str("</Nm>")
+    document(mut o, x.payer)
+    o.push_str("</Dbtr><DbtrAcct>")
+    account(mut o, x.payer)
+    o.push_str("</DbtrAcct><DbtrAgt>${agent(x.payer.ispb)}</DbtrAgt><CdtrAgt>${agent(x.payee.ispb)}</CdtrAgt><Cdtr>")
+    document(mut o, x.payee)
+    o.push_str("</Cdtr><CdtrAcct>")
+    account(mut o, x.payee)
+    if !x.key.is_empty() {
+        o.push_str("<Prxy><Id>")
+        xml.escape_text(mut o, x.key)
+        o.push_str("</Id></Prxy>")
+    }
+    o.push_str("</CdtrAcct><Purp><Cd>IPAY</Cd></Purp></CdtTrfTxInf>")
+}
+
+priv fn document(mut o: std.bytes.Bytes, p: Party) {
+    o.push_str("<Id><PrvtId><Othr><Id>${p.document}</Id></Othr></PrvtId></Id>")
+}
+
+priv fn account(mut o: std.bytes.Bytes, p: Party) {
+    o.push_str("<Id><Othr><Id>${p.account}</Id><Issr>${p.branch}</Issr></Othr></Id><Tp><Cd>TRAN</Cd></Tp>")
+}
+
+priv fn agent(ispb: str) -> str { "<FinInstnId><ClrSysMmbId><MmbId>$ispb</MmbId></ClrSysMmbId></FinInstnId>" }
+
+priv fn refund(mut o: std.bytes.Bytes, x: Refund) {
+    o.push_str("<TxInf><RtrId>${x.id}</RtrId><OrgnlEndToEndId>${x.original_id}</OrgnlEndToEndId>")
+    o.push_str("<RtrdIntrBkSttlmAmt Ccy=\"BRL\">${format_amount(x.amount)}</RtrdIntrBkSttlmAmt><SttlmPrty>HIGH</SttlmPrty><ChrgBr>SLEV</ChrgBr>")
+    o.push_str("<RtrRsnInf><Rsn><Cd>${x.reason}</Cd></Rsn></RtrRsnInf>")
+    o.push_str("<OrgnlTxRef><DbtrAgt>${agent(x.refunder_ispb)}</DbtrAgt><CdtrAgt>${agent(x.payee_ispb)}</CdtrAgt></OrgnlTxRef></TxInf>")
+}
+
+priv fn status(mut o: std.bytes.Bytes, x: Status, date: str) {
+    let end_to_end = if x.original_id.is_empty() { x.id.clone() } else { x.original_id.clone() }
+    o.push_str("<TxInfAndSts><OrgnlInstrId>${x.id}</OrgnlInstrId><OrgnlEndToEndId>$end_to_end</OrgnlEndToEndId><TxSts>${x.code}</TxSts>")
+    match x.code {
+        .RJCT => o.push_str("<StsRsnInf><Rsn><Cd>${x.reason}</Cd></Rsn></StsRsnInf>"),
+        .ACCC | .ACSC => {
+            o.push_str("<FctvIntrBkSttlmDt><DtTm>$date</DtTm></FctvIntrBkSttlmDt>")
+            o.push_str("<OrgnlTxRef><IntrBkSttlmDt>${date[0..10]}</IntrBkSttlmDt></OrgnlTxRef>")
+        }
+        .ACSP => {}
+    }
+    o.push_str("</TxInfAndSts>")
+}

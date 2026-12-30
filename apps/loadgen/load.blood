@@ -1,0 +1,100 @@
+namespace loadgen
+
+@derive(Copy, Eq)
+pub enum Kind { Outgoing, Incoming, Internal, Mixed }
+
+pub struct Plan { pub kind: Kind, pub seconds: u64, pub tasks: u64, pub rate: u64, pub accounts: u64, pub ispb: str, pub other: str, pub api_url: str, pub spi_url: str }
+
+@derive(Copy)
+pub struct Sent { pub accepted: u64, pub refused: u64 }
+
+priv const ORDERS_PER_SUBMISSION: u64 = 100
+
+/// Sends Pix for the given time, with `tasks` clients at once. With `rate`, keeps that total of
+/// Pix per second; with zero, sends as fast as it can.
+pub fn generate(p: Plan) -> Sent needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let end = std.sys.Clock.now() + p.seconds * 1_000_000_000
+    let total = Sent { accepted: 0, refused: 0 }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Sent, std.tasks.NoError>>()
+        for i in 0..p.tasks { tasks.push_linear(fork { customer(p, i, end) }) }
+        for t in move tasks {
+            let x = t.join_ok()
+            total.accepted = total.accepted + x.accepted
+            total.refused = total.refused + x.refused
+        }
+    }
+    total
+}
+
+/// In mixed mode, one task in every 32 is the other PSP, which sends 100 Pix at a time.
+priv fn is_incoming(p: Plan, i: u64) -> bool { p.kind == .Incoming || (p.kind == .Mixed && i % 32 == 0) }
+
+/// Interval between a task's submissions so the total matches `rate`. In mixed mode, half is incoming.
+priv fn interval(p: Plan, i: u64) -> u64 {
+    if p.rate == 0 { return 0 }
+    let peers: u64 = 0
+    for k in 0..p.tasks { if is_incoming(p, k) == is_incoming(p, i) { peers = peers + 1 } }
+    let per_submission = if is_incoming(p, i) { ORDERS_PER_SUBMISSION } else { 1 }
+    let share = if p.kind == .Mixed { 2 } else { 1 }
+    1_000_000_000 * peers * per_submission * share / p.rate
+}
+
+priv fn customer(p: Plan, i: u64, end: u64) -> Sent needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let r = Sent { accepted: 0, refused: 0 }
+    let n: u64 = i * 7_919
+    let step = interval(p, i)
+    let turn = std.sys.Clock.now() + step * i / p.tasks
+    while std.sys.Clock.now() < end {
+        if step > 0 {
+            let now = std.sys.Clock.now()
+            if turn >= end { break }
+            if turn > now { std.sys.Clock.sleep(std.time.Duration { ns: (turn - now).to_i64() }) }
+            turn = turn + step
+        }
+        let ok = if is_incoming(p, i) { receive_batch(p, n) } else { pay(p, n, p.kind == .Internal || (p.kind == .Mixed && n % 10 == 0)) }
+        r.accepted = r.accepted + ok
+        if ok == 0 { r.refused = r.refused + 1 }
+        n = n + 1
+    }
+    r
+}
+
+/// A Pix from one of our customers, through the API.
+priv fn pay(p: Plan, n: u64, internal: bool) -> u64 needs { http.Client, std.sys.Random } {
+    let account = n % p.accounts + 1
+    let destination = (n * 31 + 1) % p.accounts + 1
+    if destination == account { destination = account % p.accounts + 1 }
+    let key = if internal { "customer-$destination" } else { "external-$destination" }
+    let body = "{\"account\":$account,\"amount\":${n % 500 + 1},\"key\":\"$key\"}"
+    let random = std.sys.Random.bytes(16) ?? return 0
+    let req = http.ClientRequest.post("${p.api_url}/v1/pix").with_bytes_body(std.bytes.of_str(body))
+    let ready = req.with_header("Idempotency-Key", std.enc.hex_str(random)) ?? return 0
+    let r: Option<http.ClientResponse> = try http.Client.execute(ready)
+    if r is .Some(x) && x.status == 202 { 1 } else { 0 }
+}
+
+/// Pix from another PSP to our customers, straight to the SPI, 100 per submission.
+priv fn receive_batch(p: Plan, n: u64) -> u64 needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let items: Vec<icom.Item> = []
+    let now = std.sys.Clock.wall()
+    for m in 0..ORDERS_PER_SUBMISSION / iso20022.MAX_TRANSACTIONS {
+        let orders: Vec<iso20022.Order> = []
+        for k in 0..iso20022.MAX_TRANSACTIONS {
+            let i = (n * ORDERS_PER_SUBMISSION + m * 10 + k) % p.accounts + 1
+            let random = std.sys.Random.bytes(iso20022.RANDOM_BYTES) ?? return 0
+            orders.push(iso20022.Order {
+                id: iso20022.end_to_end_id(p.other, now, random), amount: i % 500 + 1, accepted_at: now
+                payer: party(p.other, i, "External"), payee: party(p.ispb, i, "Customer")
+            })
+        }
+        items.push(adapters.spi.item(p.other, iso20022.ISPB_SPI, .Orders(orders)) ?? return 0)
+    }
+    if (try adapters.spi.post_batches(p.spi_url, p.other, [items])) is .Ok(_) { ORDERS_PER_SUBMISSION } else { 0 }
+}
+
+priv fn party(ispb: str, i: u64, name: str) -> iso20022.Party {
+    let doc = "$i"
+    while doc.len() < 11 { doc = "0$doc" }
+    iso20022.Party { ispb: ispb.clone(), branch: "0001", account: "$i", document: doc, name: "$name $i" }
+}

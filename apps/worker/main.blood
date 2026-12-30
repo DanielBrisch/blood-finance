@@ -1,25 +1,25 @@
 namespace worker
 
-/// Pode ser derrubado a qualquer momento: a fila entrega de novo o que não foi confirmado.
+/// Can be killed at any time: the queue redelivers whatever was not confirmed.
 pub fn main() fails { pg.Error, tigerbeetle.Error } {
-    provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.cliente_local()) } {
-        let c = adapters.Config.do_ambiente()
-        let paralelo = adapters.numero("WORKER_PARALELO", 2)
-        let banco = adapters.postgres.Pool.abrir(c.postgres_url, paralelo * 2)?
-        defer banco.fechar()
+    provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.local_client()) } {
+        let c = adapters.Config.from_env()
+        let concurrency = adapters.number("WORKER_CONCURRENCY", 2)
+        let database = adapters.postgres.Pool.open(c.postgres_url, concurrency * 2)?
+        defer database.close()
         let tb = tigerbeetle.Client.open(0, c.tigerbeetle)?
         defer tb.close()
-        provide { adapters.postgres.Transacoes(banco, c.ispb), adapters.ledger.TigerBeetle(tb), adapters.spi.Icom(c.spi_url, c.ispb) } {
-            // `fork` dá uma thread a cada tarefa; `par_for` só daria uma por processador.
+        provide { adapters.postgres.Transactions(database, c.ispb), adapters.ledger.TigerBeetle(tb), adapters.spi.Icom(c.spi_url, c.ispb) } {
+            // `fork` gives each task a thread; `par_for` would give only one per processor.
             scope {
-                let tarefas = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                tarefas.push_linear(fork { adapters.fila.repassar_outbox(c.postgres_url, c.rabbitmq_url) })
-                for _ in 0..paralelo {
-                    tarefas.push_linear(fork { adapters.fila.processar_saidas(c.rabbitmq_url) })
-                    tarefas.push_linear(fork { adapters.fila.processar_entradas(c.rabbitmq_url) })
-                    tarefas.push_linear(fork { adapters.fila.ler_icom(c.spi_url, c.ispb, c.rabbitmq_url) })
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                tasks.push_linear(fork { adapters.queue.relay_outbox(c.postgres_url, c.rabbitmq_url) })
+                for _ in 0..concurrency {
+                    tasks.push_linear(fork { adapters.queue.process_outgoing(c.rabbitmq_url) })
+                    tasks.push_linear(fork { adapters.queue.process_incoming(c.rabbitmq_url) })
+                    tasks.push_linear(fork { adapters.queue.read_icom(c.spi_url, c.ispb, c.rabbitmq_url) })
                 }
-                for t in move tarefas { t.join_ok() }
+                for t in move tasks { t.join_ok() }
             }
         }
     }

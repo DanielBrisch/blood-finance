@@ -1,278 +1,278 @@
-/// Casos de uso. Todos podem ser repetidos sem mover dinheiro duas vezes.
+/// Use cases. All of them can be repeated without moving money twice.
 namespace core.app
 
 @derive(Eq, Show)
-pub struct Pedido {
-    pub conta: u64
-    pub valor: u64
-    /// Preencha a chave ou os dados do recebedor.
-    pub chave: str = ""
-    pub recebedor: Option<core.domain.Parte> = .None
+pub struct Request {
+    pub account: u64
+    pub amount: u64
+    /// Fill in either the key or the payee details.
+    pub key: str = ""
+    pub payee: Option<core.domain.Party> = .None
 }
 
 @derive(Copy, Eq, Show)
-pub enum Recusa {
-    ContaInvalida
-    ValorInvalido
-    RecebedorInvalido
-    /// A chave de idempotência já foi usada em um pedido diferente.
-    ChaveReutilizada
-    NaoEncontrada
-    Devolucao(core.domain.RecusaDevolucao)
+pub enum Refusal {
+    InvalidAccount
+    InvalidAmount
+    InvalidPayee
+    /// The idempotency key was already used in a different request.
+    KeyReused
+    NotFound
+    Refund(core.domain.RefundRefusal)
 }
 
-/// Maior valor aceito, para que somas em centavos nunca transbordem.
-pub const VALOR_MAXIMO: u64 = 100_000_000_000_000
+/// Largest amount accepted, so that sums in cents never overflow.
+pub const MAX_AMOUNT: u64 = 100_000_000_000_000
 
-/// Registra um Pix de um cliente nosso. O valor só é reservado no processamento.
-pub fn solicitar_pix(ispb: str, p: Pedido, chave_idempotencia: str) -> core.domain.Transacao
-    needs { core.ports.Transacoes, core.ports.Dict, core.ports.Idempotencia, std.sys.Clock, std.sys.Random }
-    fails { Recusa, core.ports.Indisponivel, std.os.Errno } {
-    if p.valor == 0 || p.valor > VALOR_MAXIMO { fail .ValorInvalido }
-    let escopo = "${p.conta}:$chave_idempotencia"
-    if repetida(escopo)? is .Some(t) { return conferir(t.clone(), p) ? }
-    let .Some(origem) = core.ports.Transacoes.conta(p.conta)? else { fail .ContaInvalida }
-    if !origem.ativa { fail .ContaInvalida }
-    let destino = if p.chave.is_empty() { p.recebedor.clone() } else { core.ports.Dict.resolver(p.chave)? }
-    let .Some(recebedor) = destino else { fail .RecebedorInvalido }
-    let agora = std.sys.Clock.wall()
-    let t = core.domain.Transacao {
-        id: iso20022.id_fim_a_fim(ispb, agora, std.sys.Random.bytes(iso20022.SORTEIO)?)
-        direcao: .Saida
-        conta: p.conta
-        valor: p.valor
-        pagador: origem.parte.clone()
-        recebedor: recebedor.clone()
-        chave: p.chave.clone()
-        criada_em: agora
+/// Records a Pix from one of our customers. The amount is only reserved during processing.
+pub fn request_pix(ispb: str, p: Request, idempotency_key: str) -> core.domain.Transaction
+    needs { core.ports.Transactions, core.ports.Dict, core.ports.Idempotency, std.sys.Clock, std.sys.Random }
+    fails { Refusal, core.ports.Unavailable, std.os.Errno } {
+    if p.amount == 0 || p.amount > MAX_AMOUNT { fail .InvalidAmount }
+    let scoped_key = "${p.account}:$idempotency_key"
+    if repeated(scoped_key)? is .Some(t) { return check(t.clone(), p) ? }
+    let .Some(origin) = core.ports.Transactions.account(p.account)? else { fail .InvalidAccount }
+    if !origin.active { fail .InvalidAccount }
+    let destination = if p.key.is_empty() { p.payee.clone() } else { core.ports.Dict.resolve(p.key)? }
+    let .Some(payee) = destination else { fail .InvalidPayee }
+    let now = std.sys.Clock.wall()
+    let t = core.domain.Transaction {
+        id: iso20022.end_to_end_id(ispb, now, std.sys.Random.bytes(iso20022.RANDOM_BYTES)?)
+        direction: .Outgoing
+        account: p.account
+        amount: p.amount
+        payer: origin.party.clone()
+        payee: payee.clone()
+        key: p.key.clone()
+        created_at: now
     }
-    if recebedor.ispb == ispb {
-        let achadas = core.ports.Transacoes.contas([recebedor.clone()])?
-        if !core.domain.recusa_de_credito(achadas[0], recebedor.documento).is_empty() { fail .RecebedorInvalido }
-        t.direcao = .Interna
-        t.contra_conta = achadas[0].clone().map({ move c => c.id }) ?? 0
-        if t.contra_conta == t.conta { fail .RecebedorInvalido }
+    if payee.ispb == ispb {
+        let found = core.ports.Transactions.accounts([payee.clone()])?
+        if !core.domain.credit_refusal(found[0], payee.document).is_empty() { fail .InvalidPayee }
+        t.direction = .Internal
+        t.counter_account = found[0].clone().map({ move c => c.id }) ?? 0
+        if t.counter_account == t.account { fail .InvalidPayee }
     }
-    match core.ports.Transacoes.criar(t, escopo)? {
-        .Repetida(antes) => conferir(antes, p)?,
+    match core.ports.Transactions.create(t, scoped_key)? {
+        .Repeated(previous) => check(previous, p)?,
         _ => {
-            core.ports.Idempotencia.guardar(escopo, t.id)
+            core.ports.Idempotency.remember(scoped_key, t.id)
             t
         }
     }
 }
 
-priv fn conferir(move t: core.domain.Transacao, p: Pedido) -> core.domain.Transacao fails { Recusa } {
-    let mesmo_destino = if p.recebedor is .Some(r) { p.chave.is_empty() == false || t.recebedor == r } else { true }
-    if t.valor != p.valor || t.chave != p.chave || !mesmo_destino { fail .ChaveReutilizada }
+priv fn check(move t: core.domain.Transaction, p: Request) -> core.domain.Transaction fails { Refusal } {
+    let same_destination = if p.payee is .Some(r) { p.key.is_empty() == false || t.payee == r } else { true }
+    if t.amount != p.amount || t.key != p.key || !same_destination { fail .KeyReused }
     t
 }
 
-priv fn repetida(escopo: str) -> Option<core.domain.Transacao>
-    needs { core.ports.Transacoes, core.ports.Idempotencia } fails { core.ports.Indisponivel } {
-    let .Some(id) = core.ports.Idempotencia.lembrar(escopo) else { return .None }
-    let achadas = core.ports.Transacoes.buscar([id])?
-    achadas.get_cloned(0)
+priv fn repeated(scoped_key: str) -> Option<core.domain.Transaction>
+    needs { core.ports.Transactions, core.ports.Idempotency } fails { core.ports.Unavailable } {
+    let .Some(id) = core.ports.Idempotency.recall(scoped_key) else { return .None }
+    let found = core.ports.Transactions.fetch([id])?
+    found.get_cloned(0)
 }
 
-/// Registra a devolução, total ou parcial, de um Pix que um cliente nosso recebeu.
-pub fn solicitar_devolucao(ispb: str, id_original: str, valor: u64, chave_idempotencia: str) -> core.domain.Transacao
-    needs { core.ports.Transacoes, core.ports.Idempotencia, std.sys.Clock, std.sys.Random }
-    fails { Recusa, core.ports.Indisponivel, std.os.Errno } {
-    let escopo = "$id_original:$chave_idempotencia"
-    if repetida(escopo)? is .Some(t) {
-        if t.valor != valor { fail .ChaveReutilizada }
+/// Records a full or partial refund of a Pix one of our customers received.
+pub fn request_refund(ispb: str, original_id: str, amount: u64, idempotency_key: str) -> core.domain.Transaction
+    needs { core.ports.Transactions, core.ports.Idempotency, std.sys.Clock, std.sys.Random }
+    fails { Refusal, core.ports.Unavailable, std.os.Errno } {
+    let scoped_key = "$original_id:$idempotency_key"
+    if repeated(scoped_key)? is .Some(t) {
+        if t.amount != amount { fail .KeyReused }
         return t.clone()
     }
-    let achadas = core.ports.Transacoes.buscar([id_original.clone()])?
-    let .Some(original) = achadas.get_cloned(0) else { fail .NaoEncontrada }
-    if original.direcao == .Saida { fail .NaoEncontrada }
-    let agora = std.sys.Clock.wall()
-    try { core.domain.validar_devolucao(original, valor, agora)? } catch {
-        // A mesma chave pode ter criado a devolução que consumiu o saldo; `criar` decide.
-        core.domain.RecusaDevolucao.ExcedeOriginal if valor <= original.valor => {}
-        e => fail .Devolucao(e)
+    let found = core.ports.Transactions.fetch([original_id.clone()])?
+    let .Some(original) = found.get_cloned(0) else { fail .NotFound }
+    if original.direction == .Outgoing { fail .NotFound }
+    let now = std.sys.Clock.wall()
+    try { core.domain.validate_refund(original, amount, now)? } catch {
+        // The same key may have created the refund that used up the balance; `create` decides.
+        core.domain.RefundRefusal.ExceedsOriginal if amount <= original.amount => {}
+        e => fail .Refund(e)
     }
-    let interna = original.direcao == .Interna
-    let t = core.domain.Transacao {
-        id: iso20022.id_devolucao(ispb, agora, std.sys.Random.bytes(iso20022.SORTEIO)?)
-        id_original: id_original.clone()
-        tipo: .Devolucao
-        direcao: if interna { .Interna } else { .Saida }
-        conta: if interna { original.contra_conta } else { original.conta }
-        contra_conta: if interna { original.conta } else { 0 }
-        valor
-        pagador: original.recebedor.clone()
-        recebedor: original.pagador.clone()
-        criada_em: agora
+    let internal = original.direction == .Internal
+    let t = core.domain.Transaction {
+        id: iso20022.refund_id(ispb, now, std.sys.Random.bytes(iso20022.RANDOM_BYTES)?)
+        original_id: original_id.clone()
+        kind: .Refund
+        direction: if internal { .Internal } else { .Outgoing }
+        account: if internal { original.counter_account } else { original.account }
+        counter_account: if internal { original.account } else { 0 }
+        amount
+        payer: original.payee.clone()
+        payee: original.payer.clone()
+        created_at: now
     }
-    match core.ports.Transacoes.criar(t, escopo)? {
-        .Repetida(antes) => {
-            if antes.valor != valor { fail .ChaveReutilizada }
-            antes
+    match core.ports.Transactions.create(t, scoped_key)? {
+        .Repeated(previous) => {
+            if previous.amount != amount { fail .KeyReused }
+            previous
         }
-        .ExcedeOriginal => fail .Devolucao(.ExcedeOriginal),
-        .Nova => {
-            core.ports.Idempotencia.guardar(escopo, t.id)
+        .ExceedsOriginal => fail .Refund(.ExceedsOriginal),
+        .Fresh => {
+            core.ports.Idempotency.remember(scoped_key, t.id)
             t
         }
     }
 }
 
-/// Reserva o valor das saídas e envia ao SPI. Transações internas liquidam aqui mesmo.
-pub fn processar_saidas(ids: [str]) needs { core.ports.Transacoes, core.ports.Ledger, core.ports.Spi } fails { core.ports.Indisponivel } {
-    let internas: Vec<core.domain.Transacao> = []
-    let externas: Vec<core.domain.Transacao> = []
-    for t in move core.ports.Transacoes.buscar(ids)? {
-        if t.estado.final() { continue }
-        match t.direcao {
-            .Interna => internas.push(t),
-            .Saida => externas.push(t),
-            .Entrada => {}
+/// Reserves the amount of outgoing transactions and sends them to the SPI. Internal ones settle right here.
+pub fn process_outgoing(ids: [str]) needs { core.ports.Transactions, core.ports.Ledger, core.ports.Spi } fails { core.ports.Unavailable } {
+    let internals: Vec<core.domain.Transaction> = []
+    let externals: Vec<core.domain.Transaction> = []
+    for t in move core.ports.Transactions.fetch(ids)? {
+        if t.state.final() { continue }
+        match t.direction {
+            .Internal => internals.push(t),
+            .Outgoing => externals.push(t),
+            .Incoming => {}
         }
     }
-    let mudancas: Vec<core.ports.Mudanca> = []
-    let envios: Vec<core.ports.Envio> = []
-    if !internas.is_empty() {
-        let rs = core.ports.Ledger.transferir(internas.map({ t => lancamento(t, t.contra_conta) }))?
+    let changes: Vec<core.ports.Change> = []
+    let submissions: Vec<core.ports.Submission> = []
+    if !internals.is_empty() {
+        let rs = core.ports.Ledger.transfer(internals.map({ t => posting(t, t.counter_account) }))?
         let i: u64 = 0
-        for t in internas {
-            mudancas.push(decidir(t.id, rs[i], .Liquidada))
+        for t in internals {
+            changes.push(decide(t.id, rs[i], .Settled))
             i = i + 1
         }
     }
-    if !externas.is_empty() {
-        let rs = core.ports.Ledger.reservar(externas.map({ t => lancamento(t, core.ports.CONTA_PI) }))?
+    if !externals.is_empty() {
+        let rs = core.ports.Ledger.reserve(externals.map({ t => posting(t, core.ports.PI_ACCOUNT) }))?
         let i: u64 = 0
-        for t in move externas {
-            mudancas.push(decidir(t.id, rs[i], .Pendente))
-            if rs[i] == .Feita { envios.push(.Transacao(t)) }
+        for t in move externals {
+            changes.push(decide(t.id, rs[i], .Pending))
+            if rs[i] == .Done { submissions.push(.Transaction(t)) }
             i = i + 1
         }
     }
-    // O estado vem antes do envio: a resposta do SPI não pode chegar a uma transação ainda `Criada`.
-    if !mudancas.is_empty() { core.ports.Transacoes.avancar(mudancas)? }
-    if !envios.is_empty() { core.ports.Spi.enviar(envios)? }
+    // The state comes before the send: the SPI's answer must not reach a transaction still `Created`.
+    if !changes.is_empty() { core.ports.Transactions.advance(changes)? }
+    if !submissions.is_empty() { core.ports.Spi.send(submissions)? }
 }
 
-priv fn lancamento(t: core.domain.Transacao, credito: u64) -> core.ports.Lancamento {
-    core.ports.Lancamento { id: t.id.clone(), debito: t.conta, credito, valor: t.valor }
+priv fn posting(t: core.domain.Transaction, credit: u64) -> core.ports.Posting {
+    core.ports.Posting { id: t.id.clone(), debit: t.account, credit, amount: t.amount }
 }
 
-priv fn decidir(id: str, r: core.ports.Reserva, feita: core.domain.Estado) -> core.ports.Mudanca {
+priv fn decide(id: str, r: core.ports.Reservation, done: core.domain.State) -> core.ports.Change {
     match r {
-        .Feita => core.ports.Mudanca { id: id.clone(), estado: feita },
-        .SemSaldo => core.ports.Mudanca { id: id.clone(), estado: .Rejeitada, motivo: core.domain.SEM_SALDO.clone() },
-        .Recusada => core.ports.Mudanca { id: id.clone(), estado: .Rejeitada, motivo: core.domain.ERRO_GENERICO.clone() },
+        .Done => core.ports.Change { id: id.clone(), state: done },
+        .InsufficientFunds => core.ports.Change { id: id.clone(), state: .Rejected, reason: core.domain.INSUFFICIENT_FUNDS.clone() },
+        .Refused => core.ports.Change { id: id.clone(), state: .Rejected, reason: core.domain.GENERIC_ERROR.clone() },
     }
 }
 
-/// Trata ordens e devoluções que chegam do SPI: valida, credita de forma provisória e responde.
-/// O cliente só recebe o dinheiro quando o SPI confirmar.
-pub fn receber(xs: [core.domain.Transacao])
-    needs { core.ports.Transacoes, core.ports.Ledger, core.ports.Spi } fails { core.ports.Indisponivel } {
+/// Handles orders and refunds arriving from the SPI: validates, credits provisionally and answers.
+/// The customer only gets the money once the SPI confirms.
+pub fn receive(xs: [core.domain.Transaction])
+    needs { core.ports.Transactions, core.ports.Ledger, core.ports.Spi } fails { core.ports.Unavailable } {
     if xs.is_empty() { return }
-    let avaliadas = avaliar(xs)?
-    let gravadas = core.ports.Transacoes.registrar(avaliadas)?
-    // O SPI pode ter rejeitado enquanto uma tentativa anterior reservava o valor.
-    let presas: Vec<core.ports.Desfecho> = []
-    for t in gravadas {
-        let nossa = avaliadas.find_index({ a => a.id == t.id && a.estado == .Rejeitada }).is_some()
-        if t.estado == .Rejeitada && !nossa { presas.push(core.ports.Desfecho { id: t.id.clone(), efetivar: false }) }
+    let evaluated = evaluate(xs)?
+    let stored = core.ports.Transactions.record(evaluated)?
+    // The SPI may have rejected it while an earlier attempt was reserving the amount.
+    let stuck: Vec<core.ports.Outcome> = []
+    for t in stored {
+        let ours = evaluated.find_index({ a => a.id == t.id && a.state == .Rejected }).is_some()
+        if t.state == .Rejected && !ours { stuck.push(core.ports.Outcome { id: t.id.clone(), post: false }) }
     }
-    if !presas.is_empty() { let _ = core.ports.Ledger.concluir(presas)? }
-    let aceitas: Vec<core.domain.Transacao> = gravadas.filter({ t => t.estado != .Rejeitada })
-    let reservas = if aceitas.is_empty() { [] } else {
-        core.ports.Ledger.reservar(aceitas.map({ t =>
-            core.ports.Lancamento { id: t.id.clone(), debito: core.ports.CONTA_PI, credito: t.conta, valor: t.valor }
+    if !stuck.is_empty() { let _ = core.ports.Ledger.complete(stuck)? }
+    let accepted: Vec<core.domain.Transaction> = stored.filter({ t => t.state != .Rejected })
+    let reservations = if accepted.is_empty() { [] } else {
+        core.ports.Ledger.reserve(accepted.map({ t =>
+            core.ports.Posting { id: t.id.clone(), debit: core.ports.PI_ACCOUNT, credit: t.account, amount: t.amount }
         }))?
     }
-    let mudancas: Vec<core.ports.Mudanca> = []
-    let envios: Vec<core.ports.Envio> = []
+    let changes: Vec<core.ports.Change> = []
+    let submissions: Vec<core.ports.Submission> = []
     let i: u64 = 0
-    for t in gravadas {
-        let motivo = t.motivo.clone()
-        if t.estado != .Rejeitada {
-            if reservas[i] != .Feita { motivo = core.domain.ERRO_GENERICO.clone() }
-            if t.estado == .Criada {
-                let estado = if motivo.is_empty() { core.domain.Estado.Pendente } else { core.domain.Estado.Rejeitada }
-                mudancas.push(core.ports.Mudanca { id: t.id.clone(), estado, motivo: motivo.clone() })
+    for t in stored {
+        let reason = t.reason.clone()
+        if t.state != .Rejected {
+            if reservations[i] != .Done { reason = core.domain.GENERIC_ERROR.clone() }
+            if t.state == .Created {
+                let state = if reason.is_empty() { core.domain.State.Pending } else { core.domain.State.Rejected }
+                changes.push(core.ports.Change { id: t.id.clone(), state, reason: reason.clone() })
             }
             i = i + 1
         }
-        envios.push(.Resposta(core.ports.Resposta { id: t.id.clone(), id_original: t.id_original.clone(), motivo }))
+        submissions.push(.Reply(core.ports.Reply { id: t.id.clone(), original_id: t.original_id.clone(), reason }))
     }
-    if !mudancas.is_empty() { core.ports.Transacoes.avancar(mudancas)? }
-    core.ports.Spi.enviar(envios)?
+    if !changes.is_empty() { core.ports.Transactions.advance(changes)? }
+    core.ports.Spi.send(submissions)?
 }
 
-/// Marca como rejeitado o que não pode ser creditado.
-priv fn avaliar(xs: [core.domain.Transacao]) -> Vec<core.domain.Transacao>
-    needs { core.ports.Transacoes } fails { core.ports.Indisponivel } {
-    let partes: Vec<core.domain.Parte> = []
-    let originais: Vec<str> = []
+/// Marks what cannot be credited as rejected.
+priv fn evaluate(xs: [core.domain.Transaction]) -> Vec<core.domain.Transaction>
+    needs { core.ports.Transactions } fails { core.ports.Unavailable } {
+    let parties: Vec<core.domain.Party> = []
+    let originals: Vec<str> = []
     for t in xs {
-        if t.tipo == .Pix { partes.push(t.recebedor.clone()) } else { originais.push(t.id_original.clone()) }
+        if t.kind == .Pix { parties.push(t.payee.clone()) } else { originals.push(t.original_id.clone()) }
     }
-    let contas = if partes.is_empty() { [] } else { core.ports.Transacoes.contas(partes)? }
-    let pagas = if originais.is_empty() { [] } else { core.ports.Transacoes.buscar(originais)? }
+    let accounts = if parties.is_empty() { [] } else { core.ports.Transactions.accounts(parties)? }
+    let paid = if originals.is_empty() { [] } else { core.ports.Transactions.fetch(originals)? }
     let i: u64 = 0
-    let out: Vec<core.domain.Transacao> = []
+    let out: Vec<core.domain.Transaction> = []
     for x in xs {
         let t = x.clone()
-        if t.tipo == .Pix {
-            t.motivo = core.domain.recusa_de_credito(contas[i], t.recebedor.documento)
-            t.conta = contas[i].clone().map({ move c => c.id }) ?? 0
+        if t.kind == .Pix {
+            t.reason = core.domain.credit_refusal(accounts[i], t.payee.document)
+            t.account = accounts[i].clone().map({ move c => c.id }) ?? 0
             i = i + 1
-        } else if pagas.find_index({ p => p.id == t.id_original && p.direcao == .Saida && p.estado == .Liquidada }) is .Some(j) {
-            // O limite de valor é conferido por `registrar`, junto com a gravação.
-            t.conta = pagas[j].conta
-            t.recebedor = pagas[j].pagador.clone()
-            t.pagador = pagas[j].recebedor.clone()
+        } else if paid.find_index({ p => p.id == t.original_id && p.direction == .Outgoing && p.state == .Settled }) is .Some(j) {
+            // The amount limit is checked by `record`, together with the write.
+            t.account = paid[j].account
+            t.payee = paid[j].payer.clone()
+            t.payer = paid[j].payee.clone()
         } else {
-            t.motivo = core.domain.ERRO_GENERICO.clone()
+            t.reason = core.domain.GENERIC_ERROR.clone()
         }
-        if !t.motivo.is_empty() { t.estado = .Rejeitada }
+        if !t.reason.is_empty() { t.state = .Rejected }
         out.push(t)
     }
     out
 }
 
-/// Aplica o desfecho que o SPI informou: efetiva ou cancela a reserva.
-pub fn concluir(xs: [core.ports.Mudanca]) needs { core.ports.Transacoes, core.ports.Ledger } fails { core.ports.Indisponivel } {
-    let finais: Vec<core.ports.Mudanca> = []
+/// Applies the outcome reported by the SPI: posts or voids the reservation.
+pub fn complete(xs: [core.ports.Change]) needs { core.ports.Transactions, core.ports.Ledger } fails { core.ports.Unavailable } {
+    let final_changes: Vec<core.ports.Change> = []
     for x in xs {
-        if x.estado.final() { finais.push(x.clone()) }
+        if x.state.final() { final_changes.push(x.clone()) }
     }
-    if finais.is_empty() { return }
-    let efeitos = core.ports.Ledger.concluir(finais.map({ x =>
-        core.ports.Desfecho { id: x.id.clone(), efetivar: x.estado == .Liquidada }
+    if final_changes.is_empty() { return }
+    let effects = core.ports.Ledger.complete(final_changes.map({ x =>
+        core.ports.Outcome { id: x.id.clone(), post: x.state == .Settled }
     }))?
-    let mudancas: Vec<core.ports.Mudanca> = []
+    let changes: Vec<core.ports.Change> = []
     let i: u64 = 0
-    for x in finais {
-        // O SPI também rejeita o que nunca reservamos. Uma contradição fica para a conciliação.
-        if efeitos[i] == .Aplicado || (efeitos[i] == .SemReserva && x.estado == .Rejeitada) { mudancas.push(x.clone()) }
+    for x in final_changes {
+        // The SPI also rejects what we never reserved. A contradiction is left for reconciliation.
+        if effects[i] == .Applied || (effects[i] == .NoReservation && x.state == .Rejected) { changes.push(x.clone()) }
         i = i + 1
     }
-    if !mudancas.is_empty() { core.ports.Transacoes.avancar(mudancas)? }
+    if !changes.is_empty() { core.ports.Transactions.advance(changes)? }
 }
 
-/// Reenvia operações cujo desfecho não chegou. O SPI repete a resposta que já deu. Devolve os ids
-/// que ainda estavam sem desfecho.
-/// Nunca cancela a reserva: sem resposta, o pagamento pode ter sido liquidado.
-pub fn reenviar(ids: [str]) -> Vec<str>
-    needs { core.ports.Transacoes, core.ports.Spi, core.ports.Ledger } fails { core.ports.Indisponivel } {
-    let entradas: Vec<core.domain.Transacao> = []
-    let saidas: Vec<str> = []
-    let abertas: Vec<str> = []
-    for t in move core.ports.Transacoes.buscar(ids)? {
-        if t.estado.final() { continue }
-        abertas.push(t.id.clone())
-        if t.direcao == .Entrada { entradas.push(t) } else { saidas.push(t.id.clone()) }
+/// Resends operations whose outcome never arrived. The SPI repeats the answer it already gave. Returns
+/// the ids that still had no outcome.
+/// Never cancels the reservation: without an answer, the payment may have settled.
+pub fn resend(ids: [str]) -> Vec<str>
+    needs { core.ports.Transactions, core.ports.Spi, core.ports.Ledger } fails { core.ports.Unavailable } {
+    let inflows: Vec<core.domain.Transaction> = []
+    let outflows: Vec<str> = []
+    let unsettled: Vec<str> = []
+    for t in move core.ports.Transactions.fetch(ids)? {
+        if t.state.final() { continue }
+        unsettled.push(t.id.clone())
+        if t.direction == .Incoming { inflows.push(t) } else { outflows.push(t.id.clone()) }
     }
-    // `receber` refaz a reserva antes de responder: aceitar sem ela deixaria o cliente sem o dinheiro.
-    receber(entradas)?
-    if !saidas.is_empty() { processar_saidas(saidas)? }
-    abertas
+    // `receive` redoes the reservation before answering: accepting without it would leave the customer without the money.
+    receive(inflows)?
+    if !outflows.is_empty() { process_outgoing(outflows)? }
+    unsettled
 }

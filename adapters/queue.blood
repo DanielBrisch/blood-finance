@@ -1,0 +1,176 @@
+/// RabbitMQ: durable queues, confirmed by both publisher and consumer.
+namespace adapters.queue
+
+/// Ids of transactions to process, one per line.
+pub const OUTGOING: str = "pix.out"
+/// XML messages received from the SPI.
+pub const INCOMING: str = "spi.in"
+/// Messages we could not read, kept for analysis.
+pub const INVALID: str = "spi.invalid"
+
+pub bundle Io = { adapters.postgres.Io, std.sys.Fs }
+
+priv const WAIT_MS: u64 = 500
+priv const PAUSE_NS: i64 = 1_000_000_000
+priv const IDS_PER_MESSAGE: u64 = 100
+priv const POLL_NS: i64 = 10_000_000
+
+/// Work done on one batch. Returns the positions of the invalid messages.
+service Work { fn run(batch: [amqp.Delivery]) -> Vec<u64> fails { core.ports.Unavailable } }
+
+priv fn open(url: str) -> (amqp.Connection, amqp.Channel) needs { Io } fails { amqp.Error } {
+    let connection = amqp.Connection.connect(url)?
+    errdefer connection.close()
+    let channel = connection.create_confirm_channel()?
+    errdefer channel.close()
+    channel.queue_declare(OUTGOING, amqp.QueueDeclareOptions { durable: true })?
+    channel.queue_declare(INVALID, amqp.QueueDeclareOptions { durable: true })?
+    let arguments = amqp.Table.new().with("x-dead-letter-exchange", "").with("x-dead-letter-routing-key", INVALID)
+    channel.queue_declare(INCOMING, amqp.QueueDeclareOptions { durable: true, arguments })?
+    (connection, channel)
+}
+
+priv fn publish(channel: amqp.Channel, queue: str, body: [u8]) needs { Io } fails { amqp.Error } {
+    let _ = channel.publish("", queue, body, amqp.Properties { delivery_mode: .Some(.Persistent) })?
+}
+
+/// Discards everything in the queues. Only for starting over with clean local data.
+pub fn purge(url: str) needs { Io } fails { amqp.Error } {
+    let (connection, channel) = open(url)?
+    defer connection.close()
+    defer channel.close()
+    for queue in [OUTGOING, INCOMING, INVALID] { let _ = channel.queue_purge(queue)? }
+}
+
+/// Publishes the outbox ids. A row only leaves the database after the queue confirms it.
+pub fn relay_outbox(postgres_url: str, rabbitmq_url: str) needs { Io } {
+    while true {
+        try { relay(postgres_url, rabbitmq_url)? } catch { _ => () }
+        std.sys.Clock.sleep(std.time.Duration { ns: PAUSE_NS })
+    }
+}
+
+priv fn relay(postgres_url: str, rabbitmq_url: str) needs { Io } fails { pg.Error, amqp.Error } {
+    let (connection, channel) = open(rabbitmq_url)?
+    defer connection.close()
+    defer channel.close()
+    let database = pg.connect(pg.Config.from_url(postgres_url)?)?
+    defer database.close()
+    // If a crash undoes the DELETE, the ids are published again, and processing them again is safe.
+    let _ = database.exec("SET synchronous_commit = off", [], 0, .None)?
+    while true {
+        let _ = database.exec("BEGIN", [], 1, .Auto)?
+        let r = database.query("DELETE FROM outbox WHERE seq IN (SELECT seq FROM outbox ORDER BY seq LIMIT 2000 FOR UPDATE SKIP LOCKED) RETURNING id", [], 2, .Auto)?
+        let ids: Vec<str> = []
+        for row in r.rows {
+            if row[0] is .Some(b) { ids.push(std.text.from_utf8_lossy(b)) }
+        }
+        let i: u64 = 0
+        while i < ids.len() {
+            let end = std.num.min(i + IDS_PER_MESSAGE, ids.len())
+            publish(channel, OUTGOING, std.text.join(ids[i..end].to_vec(), "\n"))?
+            i = end
+        }
+        if !ids.is_empty() { channel.wait_for_confirms()? }
+        let _ = database.exec("COMMIT", [], 3, .Auto)?
+        if ids.is_empty() { std.sys.Clock.sleep(std.time.Duration { ns: POLL_NS }) }
+    }
+}
+
+/// Reads the ICOM stream. The next pull confirms the batch to the SPI, and only happens once the queue has stored it.
+pub fn read_icom(spi_url: str, ispb: str, rabbitmq_url: str) needs { Io, http.Client } {
+    while true {
+        try { copy_stream(spi_url, ispb, rabbitmq_url)? } catch { _ => () }
+        std.sys.Clock.sleep(std.time.Duration { ns: PAUSE_NS })
+    }
+}
+
+priv fn copy_stream(spi_url: str, ispb: str, rabbitmq_url: str) needs { Io, http.Client } fails { core.ports.Unavailable, amqp.Error } {
+    let (connection, channel) = open(rabbitmq_url)?
+    defer connection.close()
+    defer channel.close()
+    let path = "/api/v1/out/$ispb/stream/start"
+    while true {
+        let l = adapters.spi.pull(spi_url, path)?
+        for x in l.items { publish(channel, INCOMING, x.body)? }
+        if !l.items.is_empty() { channel.wait_for_confirms()? }
+        path = l.next
+    }
+}
+
+/// Consumes in batches, forever. A failed batch goes back to the queue whole: everything can be repeated.
+priv fn consume(url: str, queue: str, size: u16) needs { Io, Work } {
+    while true {
+        let r: Option<()> = try consume_connection(url, queue, size)
+        let _ = r
+        std.sys.Clock.sleep(std.time.Duration { ns: PAUSE_NS })
+    }
+}
+
+priv fn consume_connection(url: str, queue: str, size: u16) needs { Io, Work } fails { amqp.Error } {
+    let (connection, channel) = open(url)?
+    defer connection.close()
+    defer channel.close()
+    channel.qos(size * 2)?
+    let consumer = channel.consume(queue)?
+    while true {
+        let .Some(first) = consumer.next_timeout(WAIT_MS)? else { continue }
+        let batch: Vec<amqp.Delivery> = [first]
+        while batch.len() < size.to_u64() {
+            let .Some(m) = consumer.next_timeout(0)? else { break }
+            batch.push(m)
+        }
+        let last = batch[batch.len() - 1].clone()
+        match try Work.run(batch) {
+            .Ok(invalid) => {
+                for i in invalid { channel.reject(batch[i], false)? }
+                channel.ack(last, true)?
+            }
+            .Err(_) => {
+                channel.nack(last, amqp.NackOptions { multiple: true, requeue: true })?
+                std.sys.Clock.sleep(std.time.Duration { ns: PAUSE_NS })
+            }
+        }
+    }
+}
+
+pub bundle CorePorts = { core.ports.Transactions, core.ports.Ledger, core.ports.Spi }
+
+/// Consumer of `pix.out`.
+pub fn process_outgoing(url: str) needs { Io, CorePorts } {
+    provide { OutgoingWork } { consume(url, OUTGOING, 10) }
+}
+
+/// Consumer of `spi.in`.
+pub fn process_incoming(url: str) needs { Io, CorePorts } {
+    provide { IncomingWork } { consume(url, INCOMING, 100) }
+}
+
+layer OutgoingWork: Work needs { CorePorts } {
+    fn run(batch: [amqp.Delivery]) -> Vec<u64> fails { core.ports.Unavailable } {
+        let ids: Vec<str> = []
+        for m in batch {
+            for id in std.text.from_utf8_lossy(m.body).lines() { ids.push(id.clone()) }
+        }
+        core.app.process_outgoing(ids)?
+        []
+    }
+}
+
+layer IncomingWork: Work needs { CorePorts } {
+    fn run(batch: [amqp.Delivery]) -> Vec<u64> fails { core.ports.Unavailable } {
+        let events = adapters.spi.Events {}
+        let invalid: Vec<u64> = []
+        let i: u64 = 0
+        for m in batch {
+            match try iso20022.read(m.body) {
+                .Ok(x) => adapters.spi.translate(x, mut events),
+                .Err(_) => invalid.push(i),
+            }
+            i = i + 1
+        }
+        core.app.receive(events.arrivals)?
+        core.app.complete(events.outcomes)?
+        invalid
+    }
+}

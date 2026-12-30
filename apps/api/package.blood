@@ -1,4 +1,4 @@
-/// API HTTP do PSP.
+/// The PSP's HTTP API.
 Package {
     name: "api"
     entry: "api.main"

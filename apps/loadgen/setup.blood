@@ -1,0 +1,46 @@
+namespace loadgen
+
+/// R$ 1 million per account and R$ 1 trillion in each other PSP's PI account, all fictional.
+pub const FUNDING: u64 = 100_000_000
+priv const OTHERS_FUNDING: u64 = 100_000_000_000_000
+priv const BATCH: u64 = 1_000
+/// Source of the fictional money in the PI accounts.
+priv const CASH: tigerbeetle.U128 = tigerbeetle.U128 { lo: 1, hi: 2 }
+
+/// Creates accounts, keys and balances. Safe to repeat: whatever exists stays as it is.
+pub fn setup(database: adapters.postgres.Pool, tb: tigerbeetle.Client, ispb: str, others: [str], accounts: u64)
+    needs { adapters.postgres.Io, tigerbeetle.Native } fails { core.ports.Unavailable, tigerbeetle.Error } {
+    let _ = database.text("INSERT INTO accounts (id, branch, account, document, name, funding) SELECT i, '0001', i::text, lpad(i::text, 11, '0'), 'Customer ' || i, $2::bigint FROM generate_series(1, $1::bigint) i ON CONFLICT DO NOTHING", [pg.Param.text("$accounts"), pg.Param.text("$FUNDING")])?
+    let _ = database.text("INSERT INTO keys SELECT 'customer-' || i, $2, '0001', i::text, lpad(i::text, 11, '0'), 'Customer ' || i FROM generate_series(1, $1::bigint) i ON CONFLICT DO NOTHING", [pg.Param.text("$accounts"), pg.Param.text(ispb)])?
+    let _ = database.text("INSERT INTO keys SELECT 'external-' || i, $2, '0001', i::text, lpad(i::text, 11, '0'), 'External ' || i FROM generate_series(1, $1::bigint) i ON CONFLICT DO NOTHING", [pg.Param.text("$accounts"), pg.Param.text(others[0])])?
+
+    let psp = adapters.ledger.PSP_LEDGER
+    let spi = adapters.ledger.SPI_LEDGER
+    let fresh: Vec<tigerbeetle.Account> = [
+        tigerbeetle.Account { id: adapters.ledger.account_id(core.ports.PI_ACCOUNT), ledger: psp, code: adapters.ledger.PI_CODE },
+        tigerbeetle.Account { id: CASH, ledger: spi, code: adapters.ledger.PI_CODE },
+        pi_account(ispb),
+    ]
+    for o in others { fresh.push(pi_account(o)) }
+    for i in 1..=accounts {
+        fresh.push(tigerbeetle.Account { id: adapters.ledger.account_id(i), ledger: psp, code: adapters.ledger.CUSTOMER_CODE, flags: tigerbeetle.DEBITS_MUST_NOT_EXCEED_CREDITS })
+    }
+    for batch in move adapters.spi.chunks(fresh, BATCH) { let _ = tb.create_accounts(batch)? }
+
+    // Each funding goes into both ledgers, so the PI account matches from the start.
+    let fundings: Vec<tigerbeetle.Transfer> = []
+    for i in 1..=accounts {
+        fundings.push(funding("$i", adapters.ledger.account_id(core.ports.PI_ACCOUNT), adapters.ledger.account_id(i), FUNDING, psp))
+        fundings.push(funding("pi-$i", CASH, adapters.ledger.pi_account_id(ispb), FUNDING, spi))
+    }
+    for o in others { fundings.push(funding("pi-$o", CASH, adapters.ledger.pi_account_id(o), OTHERS_FUNDING, spi)) }
+    let _ = adapters.ledger.send(tb, fundings)?
+}
+
+priv fn pi_account(ispb: str) -> tigerbeetle.Account {
+    tigerbeetle.Account { id: adapters.ledger.pi_account_id(ispb), ledger: adapters.ledger.SPI_LEDGER, code: adapters.ledger.PI_CODE, flags: tigerbeetle.DEBITS_MUST_NOT_EXCEED_CREDITS }
+}
+
+priv fn funding(id: str, sender: tigerbeetle.U128, receiver: tigerbeetle.U128, amount: u64, book: u32) -> tigerbeetle.Transfer {
+    tigerbeetle.Transfer { id: adapters.ledger.transfer_id("funding", id), debit_account_id: sender, credit_account_id: receiver, amount: tigerbeetle.U128 { lo: amount }, ledger: book, code: 2 }
+}

@@ -1,0 +1,50 @@
+/// The `Books` port on Postgres, TigerBeetle and the simulated SPI's PI account query.
+namespace adapters.books
+
+@derive(std.Json)
+struct Sum { account: u64, balance: i64 }
+
+@derive(std.Json)
+struct PiAccount { balance: i64, pending_debit: u64 }
+
+priv const EXPECTED: str = "WITH m AS (SELECT account, CASE direction WHEN 1 THEN amount ELSE -amount END AS v FROM transactions WHERE state = 2 UNION ALL SELECT counter_account, amount FROM transactions WHERE state = 2 AND direction = 2 UNION ALL SELECT id, funding FROM accounts), s AS (SELECT account, sum(v)::bigint AS balance FROM m GROUP BY account) SELECT coalesce(json_agg(s), '[]') FROM s"
+priv const BATCH: u64 = 1_000
+
+pub layer adapters.books.Live(database: adapters.postgres.Pool, tb: tigerbeetle.Client, spi_url: str, ispb: str): core.reconciliation.Books
+    needs { adapters.postgres.Io, tigerbeetle.Native, http.Client } {
+    fn unsettled() -> u64 fails { core.ports.Unavailable } {
+        std.num.parse_u64(database.text("SELECT count(*) FROM transactions WHERE state < 2", [])?) ?? 0
+    }
+
+    fn overdue(seconds: u64) -> Vec<str> fails { core.ports.Unavailable } {
+        let sql = "SELECT coalesce(json_agg(id), '[]') FROM (SELECT id FROM transactions WHERE state < 2 AND received_at < now() - $1::float8 * interval '1 second' ORDER BY received_at LIMIT 1000) t"
+        std.json.decode<Vec<str>>(database.text(sql, [pg.Param.text("$seconds")])?) ?? fail core.ports.Unavailable { resource: "postgres" }
+    }
+
+    fn expectations() -> Vec<core.reconciliation.Expected> fails { core.ports.Unavailable } {
+        let sums = std.json.decode<Vec<Sum>>(database.text(EXPECTED, [])?) ?? fail core.ports.Unavailable { resource: "postgres" }
+        sums.map({ s => core.reconciliation.Expected { account: s.account, balance: s.balance } })
+    }
+
+    fn positions(accounts: [u64]) -> Vec<Option<core.reconciliation.Position>> fails { core.ports.Unavailable } {
+        let found = Map.new<u64, core.reconciliation.Position>()
+        for ids in move adapters.spi.chunks(accounts, BATCH) {
+            let read_back = try { tb.lookup_accounts(ids.map({ id => adapters.ledger.account_id(id) }))? } catch {
+                e => fail core.ports.Unavailable { resource: "tigerbeetle", detail: "$e" }
+            }
+            for a in read_back {
+                found.insert(a.id.lo, core.reconciliation.Position { balance: a.credits_posted.lo.to_i64() - a.debits_posted.lo.to_i64(), reserved: a.debits_pending.lo + a.credits_pending.lo })
+            }
+        }
+        accounts.to_vec().map({ id => found.lookup(id) })
+    }
+
+    fn pi_account() -> core.reconciliation.Position fails { core.ports.Unavailable } {
+        let r = try { http.Client.execute(http.ClientRequest.get("$spi_url/sim/pi-accounts/$ispb"))? } catch {
+            e => fail core.ports.Unavailable { resource: "spi", detail: "$e" }
+        }
+        let text = std.bytes.to_str(r.bytes()) ?? ""
+        let c = std.json.decode<PiAccount>(text) ?? fail core.ports.Unavailable { resource: "spi", detail: "PI account" }
+        core.reconciliation.Position { balance: c.balance, reserved: c.pending_debit }
+    }
+}

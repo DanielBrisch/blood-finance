@@ -1,0 +1,182 @@
+/// In-memory ports for testing the use cases.
+namespace core.app
+
+pub const OURS: str = "11111111"
+pub const OTHER: str = "22222222"
+
+pub fn party(ispb: str, account: str) -> core.domain.Party {
+    core.domain.Party { ispb: ispb.clone(), branch: "0001", account: account.clone(), document: "doc$account", name: "Customer $account" }
+}
+
+layer LedgerMem: core.ports.Ledger {
+    let reservations: std.sync.Shared<std.sync.Mutex<Map<str, (core.ports.Posting, u8)>>> = std.sync.Shared.new_mutex<Map<str, (core.ports.Posting, u8)>>(Map.new<str, (core.ports.Posting, u8)>())
+    let balances: std.sync.Shared<std.sync.Mutex<Map<u64, i64>>> = std.sync.Shared.new_mutex<Map<u64, i64>>(Map.new<u64, i64>())
+
+    fn reserve(xs: [core.ports.Posting]) -> Vec<core.ports.Reservation> { move_funds(reservations, balances, xs, 0) }
+    fn transfer(xs: [core.ports.Posting]) -> Vec<core.ports.Reservation> { move_funds(reservations, balances, xs, 1) }
+    fn complete(xs: [core.ports.Outcome]) -> Vec<core.ports.Effect> {
+        let out: Vec<core.ports.Effect> = []
+        for x in xs {
+            let effect = std.sync.Shared.with_mutex(reservations, { mut rs =>
+                match rs.lookup(x.id) {
+                    .None => core.ports.Effect.NoReservation,
+                    .Some((l, phase)) => {
+                        let wanted: u8 = if x.post { 1 } else { 2 }
+                        if phase == 0 {
+                            rs.insert(x.id.clone(), (l.clone(), wanted))
+                            std.sync.Shared.with_mutex(balances, { mut s =>
+                                if x.post { s.insert(l.credit, (s.lookup(l.credit) ?? 0) + l.amount.to_i64()) } else { s.insert(l.debit, (s.lookup(l.debit) ?? 0) + l.amount.to_i64()) }
+                            })
+                            core.ports.Effect.Applied
+                        } else if phase == wanted { core.ports.Effect.Applied } else { core.ports.Effect.Contradicted }
+                    }
+                }
+            })
+            out.push(effect)
+        }
+        out
+    }
+    fn balance(account: u64) -> Option<core.ports.Balance> {
+        let s = std.sync.Shared.with_mutex(balances, { s => s.lookup(account) ?? 0 })
+        let pending_debit: u64 = 0
+        let pending_credit: u64 = 0
+        std.sync.Shared.with_mutex(reservations, { rs =>
+            rs.for_each({ _, r =>
+                let (l, phase) = r
+                if phase == 0 && l.debit == account { pending_debit = pending_debit + l.amount }
+                if phase == 0 && l.credit == account { pending_credit = pending_credit + l.amount }
+            })
+        })
+        .Some(core.ports.Balance { available: std.num.max(s, 0).to_u64(), pending_debit, pending_credit })
+    }
+}
+
+priv fn move_funds(reservations: std.sync.Shared<std.sync.Mutex<Map<str, (core.ports.Posting, u8)>>>, balances: std.sync.Shared<std.sync.Mutex<Map<u64, i64>>>, xs: [core.ports.Posting], phase: u8) -> Vec<core.ports.Reservation> {
+    let out: Vec<core.ports.Reservation> = []
+    for x in xs {
+        let r = std.sync.Shared.with_mutex(reservations, { mut rs =>
+            if rs.contains(x.id) { return core.ports.Reservation.Done }
+            let ok = std.sync.Shared.with_mutex(balances, { mut s =>
+                let held = s.lookup(x.debit) ?? 0
+                if x.debit != core.ports.PI_ACCOUNT && held < x.amount.to_i64() { return false }
+                s.insert(x.debit, held - x.amount.to_i64())
+                if phase == 1 { s.insert(x.credit, (s.lookup(x.credit) ?? 0) + x.amount.to_i64()) }
+                true
+            })
+            if !ok { return core.ports.Reservation.InsufficientFunds }
+            rs.insert(x.id.clone(), (x.clone(), phase))
+            core.ports.Reservation.Done
+        })
+        out.push(r)
+    }
+    out
+}
+
+layer TransactionsMem: core.ports.Transactions {
+    let ts: std.sync.Shared<std.sync.Mutex<Map<str, core.domain.Transaction>>> = std.sync.Shared.new_mutex<Map<str, core.domain.Transaction>>(Map.new<str, core.domain.Transaction>())
+    let keys: std.sync.Shared<std.sync.Mutex<Map<str, str>>> = std.sync.Shared.new_mutex<Map<str, str>>(Map.new<str, str>())
+
+    fn create(t: core.domain.Transaction, key: str) -> core.ports.Creation {
+        if std.sync.Shared.with_mutex(keys, { c => c.lookup(key) }) is .Some(id) {
+            if std.sync.Shared.with_mutex(ts, { m => m.lookup(id) }) is .Some(previous) { return .Repeated(previous.clone()) }
+        }
+        if !consume(ts, t) { return .ExceedsOriginal }
+        std.sync.Shared.with_mutex(ts, { mut m => m.insert(t.id.clone(), t.clone()) })
+        std.sync.Shared.with_mutex(keys, { mut c => c.insert(key.clone(), t.id.clone()) })
+        .Fresh
+    }
+    fn fetch(ids: [str]) -> Vec<core.domain.Transaction> {
+        let out: Vec<core.domain.Transaction> = []
+        for id in ids { if std.sync.Shared.with_mutex(ts, { m => m.lookup(id) }) is .Some(t) { out.push(t.clone()) } }
+        out
+    }
+    fn record(xs: [core.domain.Transaction]) -> Vec<core.domain.Transaction> {
+        let out: Vec<core.domain.Transaction> = []
+        for x in xs {
+            let previous = std.sync.Shared.with_mutex(ts, { m => m.lookup(x.id) })
+            if previous is .Some(t) { out.push(t.clone()); continue }
+            let t = x.clone()
+            if t.state != .Rejected && !consume(ts, t) {
+                t.state = .Rejected
+                t.reason = core.domain.AMOUNT_EXCEEDS_ORIGINAL.clone()
+            }
+            std.sync.Shared.with_mutex(ts, { mut m => m.insert(t.id.clone(), t.clone()) })
+            out.push(t)
+        }
+        out
+    }
+    fn advance(xs: [core.ports.Change]) {
+        for x in xs {
+            std.sync.Shared.with_mutex(ts, { mut m =>
+                if m.lookup(x.id) is .Some(previous) {
+                    if previous.state.final() || (previous.state == .Pending && x.state == .Created) { return }
+                    let t = previous.clone()
+                    t.state = x.state
+                    t.reason = x.reason.clone()
+                    if t.kind == .Refund && x.state == .Rejected {
+                        if m.lookup(t.original_id) is .Some(o) {
+                            let new = o.clone()
+                            new.refunded = new.refunded - t.amount
+                            m.insert(new.id.clone(), new.clone())
+                        }
+                    }
+                    m.insert(t.id.clone(), t.clone())
+                }
+            })
+        }
+    }
+    fn account(id: u64) -> Option<core.domain.Account> { customer(id) }
+    fn accounts(parties: [core.domain.Party]) -> Vec<Option<core.domain.Account>> {
+        parties.to_vec().map({ p => customer(std.num.parse_u64(p.account) ?? 0) })
+    }
+}
+
+/// Customers 1 and 2 are active; 3 closed the account.
+priv fn customer(id: u64) -> Option<core.domain.Account> {
+    if id == 0 || id > 3 { return .None }
+    .Some(core.domain.Account { id, party: party(OURS, "$id"), active: id != 3 })
+}
+
+priv fn consume(ts: std.sync.Shared<std.sync.Mutex<Map<str, core.domain.Transaction>>>, t: core.domain.Transaction) -> bool {
+    if t.kind != .Refund { return true }
+    std.sync.Shared.with_mutex(ts, { mut m =>
+        let .Some(o) = m.lookup(t.original_id) else { return false }
+        if o.refunded + t.amount > o.amount { return false }
+        let new = o.clone()
+        new.refunded = new.refunded + t.amount
+        m.insert(new.id.clone(), new.clone())
+        true
+    })
+}
+
+layer DictMem: core.ports.Dict {
+    fn resolve(key: str) -> Option<core.domain.Party> {
+        match key {
+            "bia@other" => .Some(party(OTHER, "900")),
+            "two@ours" => .Some(party(OURS, "2")),
+            "three@ours" => .Some(party(OURS, "3")),
+            _ => .None,
+        }
+    }
+}
+
+layer IdempotencyMem: core.ports.Idempotency {
+    fn recall(_key: str) -> Option<str> { .None }
+    fn remember(_key: str, _id: str) {}
+}
+
+/// Keeps everything that was sent, so the test can answer as the SPI.
+pub shareable service SentLog {
+    fn drain() -> Vec<core.ports.Submission>
+    fn add(xs: [core.ports.Submission])
+}
+
+layer SentLogMem: SentLog {
+    let xs: std.sync.Shared<std.sync.Mutex<Vec<core.ports.Submission>>> = std.sync.Shared.new_mutex<Vec<core.ports.Submission>>([])
+    fn drain() -> Vec<core.ports.Submission> { std.sync.Shared.with_mutex(xs, { mut v => std.mem.take(mut v) }) }
+    fn add(added: [core.ports.Submission]) { std.sync.Shared.with_mutex(xs, { mut v => for n in added { v.push(n.clone()) } }) }
+}
+
+layer SpiMem: core.ports.Spi needs { SentLog } {
+    fn send(xs: [core.ports.Submission]) { SentLog.add(xs) }
+}

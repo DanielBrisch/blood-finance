@@ -1,157 +1,157 @@
-/// Porta `Spi` sobre a ICOM, e a leitura do fluxo de saída.
+/// The `Spi` port on the ICOM, and the reading of the outbound stream.
 namespace adapters.spi
 
-priv const TENTATIVAS_429: u64 = 20
-priv const EM_PARALELO: u64 = 8
+priv const RETRIES_429: u64 = 20
+priv const PARALLEL: u64 = 8
 
 pub bundle Io = { http.Client, std.sys.Clock, std.sys.Random }
 
-/// Um evento lido do SPI, já no vocabulário do núcleo.
-pub struct Eventos {
-    pub chegadas: Vec<core.domain.Transacao> = []
-    pub desfechos: Vec<core.ports.Mudanca> = []
+/// An event read from the SPI, already in the core's vocabulary.
+pub struct Events {
+    pub arrivals: Vec<core.domain.Transaction> = []
+    pub outcomes: Vec<core.ports.Change> = []
 }
 
 pub layer adapters.spi.Icom(url: str, ispb: str): core.ports.Spi needs { Io } {
-    fn enviar(xs: [core.ports.Envio]) fails { core.ports.Indisponivel } {
-        postar(url, ispb, lotes(ispb, xs)?)?
+    fn send(xs: [core.ports.Submission]) fails { core.ports.Unavailable } {
+        post_batches(url, ispb, batches(ispb, xs)?)?
     }
 }
 
-/// Agrupa em mensagens de até 10 operações e envios de até 10 mensagens.
-priv fn lotes(ispb: str, xs: [core.ports.Envio]) -> Vec<Vec<icom.Item>> needs { std.sys.Clock, std.sys.Random } fails { core.ports.Indisponivel } {
-    let ordens: Vec<iso20022.Ordem> = []
-    let devolucoes: Vec<iso20022.Devolucao> = []
-    let situacoes: Vec<iso20022.Situacao> = []
+/// Groups up to 10 operations per message and up to 10 messages per submission.
+priv fn batches(ispb: str, xs: [core.ports.Submission]) -> Vec<Vec<icom.Item>> needs { std.sys.Clock, std.sys.Random } fails { core.ports.Unavailable } {
+    let orders: Vec<iso20022.Order> = []
+    let refunds: Vec<iso20022.Refund> = []
+    let statuses: Vec<iso20022.Status> = []
     for x in xs {
         match x {
-            .Transacao(t) if t.tipo == .Pix => ordens.push(ordem(t)),
-            .Transacao(t) => devolucoes.push(iso20022.Devolucao {
-                id: t.id.clone(), id_original: t.id_original.clone(), valor: t.valor
-                ispb_devolvedor: t.pagador.ispb.clone(), ispb_recebedor: t.recebedor.ispb.clone()
+            .Transaction(t) if t.kind == .Pix => orders.push(order(t)),
+            .Transaction(t) => refunds.push(iso20022.Refund {
+                id: t.id.clone(), original_id: t.original_id.clone(), amount: t.amount
+                refunder_ispb: t.payer.ispb.clone(), payee_ispb: t.payee.ispb.clone()
             }),
-            .Resposta(r) => situacoes.push(iso20022.Situacao {
-                id: r.id.clone(), id_original: r.id_original.clone(), motivo: r.motivo.clone()
-                codigo: if r.motivo.is_empty() { .ACSP } else { .RJCT }
+            .Reply(r) => statuses.push(iso20022.Status {
+                id: r.id.clone(), original_id: r.original_id.clone(), reason: r.reason.clone()
+                code: if r.reason.is_empty() { .ACSP } else { .RJCT }
             }),
         }
     }
-    let itens: Vec<icom.Item> = []
-    for ys in move fatias(ordens, iso20022.MAX_TRANSACOES) { itens.push(item(ispb, iso20022.ISPB_SPI, .Ordens(ys))?) }
-    for ys in move fatias(devolucoes, iso20022.MAX_TRANSACOES) { itens.push(item(ispb, iso20022.ISPB_SPI, .Devolucoes(ys))?) }
-    for ys in move fatias(situacoes, iso20022.MAX_TRANSACOES) { itens.push(item(ispb, iso20022.ISPB_SPI, .Situacoes(ys))?) }
-    fatias(itens, icom.MAX_MENSAGENS)
+    let items: Vec<icom.Item> = []
+    for ys in move chunks(orders, iso20022.MAX_TRANSACTIONS) { items.push(item(ispb, iso20022.ISPB_SPI, .Orders(ys))?) }
+    for ys in move chunks(refunds, iso20022.MAX_TRANSACTIONS) { items.push(item(ispb, iso20022.ISPB_SPI, .Refunds(ys))?) }
+    for ys in move chunks(statuses, iso20022.MAX_TRANSACTIONS) { items.push(item(ispb, iso20022.ISPB_SPI, .Statuses(ys))?) }
+    chunks(items, icom.MAX_MESSAGES)
 }
 
-pub fn item(de: str, para: str, move corpo: iso20022.Corpo) -> icom.Item needs { std.sys.Clock, std.sys.Random } fails { core.ports.Indisponivel } {
-    let sorteio = std.sys.Random.bytes(iso20022.SORTEIO) ?? fail core.ports.Indisponivel { recurso: "sorteio" }
-    let m = iso20022.Mensagem {
-        cabecalho: iso20022.Cabecalho { de: de.clone(), para: para.clone(), id: iso20022.id_mensagem(de, sorteio), criada_em: std.sys.Clock.wall() }
-        corpo
+pub fn item(sender: str, receiver: str, move body: iso20022.Body) -> icom.Item needs { std.sys.Clock, std.sys.Random } fails { core.ports.Unavailable } {
+    let random = std.sys.Random.bytes(iso20022.RANDOM_BYTES) ?? fail core.ports.Unavailable { resource: "random" }
+    let m = iso20022.Message {
+        header: iso20022.Header { sender: sender.clone(), receiver: receiver.clone(), id: iso20022.message_id(sender, random), created_at: std.sys.Clock.wall() }
+        body
     }
-    icom.Item { corpo: std.bytes.of_str(m.para_xml()) }
+    icom.Item { body: std.bytes.of_str(m.to_xml()) }
 }
 
-/// Envia os lotes ao mesmo tempo. Quem passa do limite do SPI espera o `Retry-After` e tenta de novo;
-/// se ainda assim não couber, a fila repete depois.
-pub fn postar(url: str, ispb: str, lotes: [Vec<icom.Item>]) needs { http.Client, std.sys.Clock } fails { core.ports.Indisponivel } {
-    let faltam: Vec<http.ClientRequest> = []
-    for lote in lotes {
-        let req = http.ClientRequest.post("$url/api/v1/in/$ispb/msgs").with_bytes_body(icom.juntar(lote))
-        faltam.push(req.with_header("Content-Type", icom.MULTIPART) ?? fail indisponivel("cabeçalho"))
+/// Sends the batches at the same time. Whoever exceeds the SPI limit waits for `Retry-After` and tries
+/// again; if it still does not fit, the queue repeats it later.
+pub fn post_batches(url: str, ispb: str, batches: [Vec<icom.Item>]) needs { http.Client, std.sys.Clock } fails { core.ports.Unavailable } {
+    let remaining: Vec<http.ClientRequest> = []
+    for batch in batches {
+        let req = http.ClientRequest.post("$url/api/v1/in/$ispb/msgs").with_bytes_body(icom.join(batch))
+        remaining.push(req.with_header("Content-Type", icom.MULTIPART) ?? fail unavailable("header"))
     }
-    for _ in 0..TENTATIVAS_429 {
-        let adiados: Vec<http.ClientRequest> = []
-        let espera: u64 = 0
+    for _ in 0..RETRIES_429 {
+        let deferred: Vec<http.ClientRequest> = []
+        let delay: u64 = 0
         let i: u64 = 0
-        for x in move http.Client.execute_all(faltam, EM_PARALELO) {
+        for x in move http.Client.execute_all(remaining, PARALLEL) {
             match x {
                 .Ok(r) if r.status == 201 => {}
                 .Ok(r) if r.status == 429 => {
-                    adiados.push(faltam[i].clone())
-                    espera = std.num.max(espera, r.retry_after_secs() ?? 1)
+                    deferred.push(remaining[i].clone())
+                    delay = std.num.max(delay, r.retry_after_secs() ?? 1)
                 }
-                .Ok(r) => fail indisponivel("HTTP ${r.status}"),
-                .Err(e) => fail indisponivel("$e"),
+                .Ok(r) => fail unavailable("HTTP ${r.status}"),
+                .Err(e) => fail unavailable("$e"),
             }
             i = i + 1
         }
-        if adiados.is_empty() { return }
-        faltam = adiados
-        std.sys.Clock.sleep(std.time.Duration { ns: espera.to_i64() * 1_000_000_000 })
+        if deferred.is_empty() { return }
+        remaining = deferred
+        std.sys.Clock.sleep(std.time.Duration { ns: delay.to_i64() * 1_000_000_000 })
     }
-    fail indisponivel("limite de envio do SPI")
+    fail unavailable("SPI send limit")
 }
 
-priv fn indisponivel(detalhe: str) -> core.ports.Indisponivel { core.ports.Indisponivel { recurso: "spi", detalhe: detalhe.clone() } }
+priv fn unavailable(detail: str) -> core.ports.Unavailable { core.ports.Unavailable { resource: "spi", detail: detail.clone() } }
 
-pub struct Leitura { pub itens: Vec<icom.Item>, pub proximo: str }
+pub struct Reading { pub items: Vec<icom.Item>, pub next: str }
 
-/// Lê o próximo lote. Pedir `proximo` confirma ao SPI o recebimento do lote anterior.
-pub fn puxar(url: str, caminho: str) -> Leitura needs { http.Client } fails { core.ports.Indisponivel } {
-    let req = http.ClientRequest.get("$url$caminho").with_header("Accept", "multipart/mixed") ?? fail indisponivel("cabeçalho")
-    let r = try { http.Client.execute(req)? } catch { e => fail indisponivel("$e") }
-    let proximo = r.header("PI-Pull-Next") ?? ""
-    if r.status == 204 { return Leitura { itens: [], proximo } }
-    if r.status != 200 { fail indisponivel("HTTP ${r.status}") }
-    let itens = icom.separar(r.header("Content-Type") ?? "", r.header("PI-ResourceId") ?? "", r.bytes()) ?? fail indisponivel("multipart")
-    Leitura { itens, proximo }
+/// Reads the next batch. Pulling `next` confirms the previous batch to the SPI.
+pub fn pull(url: str, path: str) -> Reading needs { http.Client } fails { core.ports.Unavailable } {
+    let req = http.ClientRequest.get("$url$path").with_header("Accept", "multipart/mixed") ?? fail unavailable("header")
+    let r = try { http.Client.execute(req)? } catch { e => fail unavailable("$e") }
+    let next = r.header("PI-Pull-Next") ?? ""
+    if r.status == 204 { return Reading { items: [], next } }
+    if r.status != 200 { fail unavailable("HTTP ${r.status}") }
+    let items = icom.split(r.header("Content-Type") ?? "", r.header("PI-ResourceId") ?? "", r.bytes()) ?? fail unavailable("multipart")
+    Reading { items, next }
 }
 
-priv fn ordem(t: core.domain.Transacao) -> iso20022.Ordem {
-    iso20022.Ordem {
-        id: t.id.clone(), valor: t.valor, aceita_em: t.criada_em
-        pagador: para_iso(t.pagador), recebedor: para_iso(t.recebedor), chave: t.chave.clone()
+priv fn order(t: core.domain.Transaction) -> iso20022.Order {
+    iso20022.Order {
+        id: t.id.clone(), amount: t.amount, accepted_at: t.created_at
+        payer: to_iso(t.payer), payee: to_iso(t.payee), key: t.key.clone()
     }
 }
 
-priv fn para_iso(p: core.domain.Parte) -> iso20022.Parte {
-    iso20022.Parte { ispb: p.ispb.clone(), agencia: p.agencia.clone(), conta: p.conta.clone(), documento: p.documento.clone(), nome: p.nome.clone() }
+priv fn to_iso(p: core.domain.Party) -> iso20022.Party {
+    iso20022.Party { ispb: p.ispb.clone(), branch: p.branch.clone(), account: p.account.clone(), document: p.document.clone(), name: p.name.clone() }
 }
 
-priv fn de_iso(p: iso20022.Parte) -> core.domain.Parte {
-    core.domain.Parte { ispb: p.ispb.clone(), agencia: p.agencia.clone(), conta: p.conta.clone(), documento: p.documento.clone(), nome: p.nome.clone() }
+priv fn from_iso(p: iso20022.Party) -> core.domain.Party {
+    core.domain.Party { ispb: p.ispb.clone(), branch: p.branch.clone(), account: p.account.clone(), document: p.document.clone(), name: p.name.clone() }
 }
 
-/// Acumula em `out` o que a mensagem traz.
-pub fn traduzir(m: iso20022.Mensagem, mut out: Eventos) {
-    match m.corpo {
-        .Ordens(xs) => for x in xs {
-            out.chegadas.push(core.domain.Transacao {
-                id: x.id.clone(), direcao: .Entrada, conta: 0, valor: x.valor
-                pagador: de_iso(x.pagador), recebedor: de_iso(x.recebedor), chave: x.chave.clone(), criada_em: x.aceita_em
+/// Adds what the message brings to `out`.
+pub fn translate(m: iso20022.Message, mut out: Events) {
+    match m.body {
+        .Orders(xs) => for x in xs {
+            out.arrivals.push(core.domain.Transaction {
+                id: x.id.clone(), direction: .Incoming, account: 0, amount: x.amount
+                payer: from_iso(x.payer), payee: from_iso(x.payee), key: x.key.clone(), created_at: x.accepted_at
             })
         }
-        .Devolucoes(xs) => for x in xs {
-            let vazia = core.domain.Parte { ispb: "", agencia: "", conta: "", documento: "" }
-            out.chegadas.push(core.domain.Transacao {
-                id: x.id.clone(), id_original: x.id_original.clone(), tipo: .Devolucao, direcao: .Entrada, conta: 0, valor: x.valor
-                pagador: core.domain.Parte { ispb: x.ispb_devolvedor.clone(), ..vazia.clone() }
-                recebedor: core.domain.Parte { ispb: x.ispb_recebedor.clone(), ..vazia }
-                criada_em: m.cabecalho.criada_em
+        .Refunds(xs) => for x in xs {
+            let empty = core.domain.Party { ispb: "", branch: "", account: "", document: "" }
+            out.arrivals.push(core.domain.Transaction {
+                id: x.id.clone(), original_id: x.original_id.clone(), kind: .Refund, direction: .Incoming, account: 0, amount: x.amount
+                payer: core.domain.Party { ispb: x.refunder_ispb.clone(), ..empty.clone() }
+                payee: core.domain.Party { ispb: x.payee_ispb.clone(), ..empty }
+                created_at: m.header.created_at
             })
         }
-        .Situacoes(xs) => for x in xs {
-            let estado = match x.codigo {
-                .ACSC | .ACCC => core.domain.Estado.Liquidada,
-                .RJCT => core.domain.Estado.Rejeitada,
+        .Statuses(xs) => for x in xs {
+            let state = match x.code {
+                .ACSC | .ACCC => core.domain.State.Settled,
+                .RJCT => core.domain.State.Rejected,
                 .ACSP => continue,
             }
-            out.desfechos.push(core.ports.Mudanca { id: x.id.clone(), estado, motivo: x.motivo.clone() })
+            out.outcomes.push(core.ports.Change { id: x.id.clone(), state, reason: x.reason.clone() })
         }
     }
 }
 
-pub fn fatias<T: std.Clone>(xs: [T], n: u64) -> Vec<Vec<T>> {
+pub fn chunks<T: std.Clone>(xs: [T], n: u64) -> Vec<Vec<T>> {
     let out: Vec<Vec<T>> = []
     let i: u64 = 0
     while i < xs.len {
-        let fim = std.num.min(i + n, xs.len)
-        out.push(xs[i..fim].to_vec())
-        i = fim
+        let end = std.num.min(i + n, xs.len)
+        out.push(xs[i..end].to_vec())
+        i = end
     }
     out
 }
 
-/// O SPI simulado atende em HTTP simples, nesta máquina.
-pub fn cliente_local() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }
+/// The simulated SPI serves plain HTTP on this machine.
+pub fn local_client() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }

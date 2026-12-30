@@ -2,36 +2,36 @@ namespace spi_sim
 
 pub fn main() fails { tigerbeetle.Error, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks } {
-        let c = adapters.Config.do_ambiente()
-        let regras = Regras {
-            rejeitar: adapters.numero("SPI_REJEITAR_PCT", 0)
-            duplicar: adapters.numero("SPI_DUPLICAR_PCT", 0)
-            sem_resposta: adapters.numero("SPI_SEM_RESPOSTA_PCT", 0)
-            atraso_ms: adapters.numero("SPI_ATRASO_MS", 0)
-            prazo_ms: adapters.numero("SPI_PRAZO_S", 30) * 1000
-            semente: adapters.numero("SPI_SEMENTE", 1)
-            limitar: adapters.texto("SPI_PERFIL", "stress") == "bacen"
+        let c = adapters.Config.from_env()
+        let rules = Rules {
+            reject: adapters.number("SPI_REJECT_PCT", 0)
+            duplicate: adapters.number("SPI_DUPLICATE_PCT", 0)
+            no_reply: adapters.number("SPI_NO_REPLY_PCT", 0)
+            delay_ms: adapters.number("SPI_DELAY_MS", 0)
+            deadline_ms: adapters.number("SPI_DEADLINE_S", 30) * 1000
+            seed: adapters.number("SPI_SEED", 1)
+            throttle: adapters.text("SPI_PROFILE", "stress") == "bacen"
         }
-        let outros = adapters.texto("SPI_OUTROS_PSPS", "22222222,33333333").split(",")
+        let others = adapters.text("SPI_OTHER_PSPS", "22222222,33333333").split(",")
         let tb = tigerbeetle.Client.open(0, c.tigerbeetle)?
         defer tb.close()
-        let estado: std.sync.Shared<std.sync.Mutex<Estado>> = std.sync.Shared.new_mutex<Estado>(Estado.novo(regras, c.ispb, outros))
-        defer estado.release_mutex()
+        let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State.new(rules, c.ispb, others))
+        defer state.release_mutex()
         scope {
-            let relogio = fork { bater(estado, tb) }
-            defer relogio.join_ok()
-            provide { Rotas, Tratador(estado, tb) } { adapters.api.servir(c.spi_porta, 16)? }
+            let clock = fork { tick(state, tb) }
+            defer clock.join_ok()
+            provide { Routes, Handler(state, tb) } { adapters.api.serve(c.spi_port, 16)? }
         }
     }
 }
 
-/// Cuida do que depende da hora: respostas agendadas, prazos e fluxos abandonados.
-priv fn bater(estado: std.sync.Shared<std.sync.Mutex<Estado>>, tb: tigerbeetle.Client) needs { tigerbeetle.Native, std.sys.Clock, std.sys.Random } {
+/// Handles what depends on time: scheduled answers, deadlines and abandoned streams.
+priv fn tick(state: std.sync.Shared<std.sync.Mutex<State>>, tb: tigerbeetle.Client) needs { tigerbeetle.Native, std.sys.Clock, std.sys.Random } {
     while true {
         std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
-        let vencidas: Vec<Desfecho> = []
-        let agora = agora_ms()
-        estado.with_mutex({ mut e => e.vencer(agora, mut vencidas) })
-        encerrar_todas(estado, tb, vencidas)
+        let due: Vec<Outcome> = []
+        let now = now_ms()
+        state.with_mutex({ mut e => e.expire(now, mut due) })
+        close_all(state, tb, due)
     }
 }

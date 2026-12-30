@@ -1,185 +1,185 @@
-/// Porta `Transacoes` sobre Postgres. A lógica de cada comando fica em `db/migrations`.
+/// The `Transactions` port on Postgres. The logic of each command lives in `db/migrations`.
 namespace adapters.postgres
 
-/// Conexões compartilhadas entre tarefas. Quem pega uma conexão sempre a devolve.
+/// Connections shared between tasks. Whoever takes a connection always gives it back.
 pub struct Pool {
-    priv livres: std.sync.Channel<pg.Conn>
+    priv idle: std.sync.Channel<pg.Conn>
     priv config: pg.Config
-    /// Transações novas à espera de um lote, e as vagas de quem grava lotes.
-    priv novas: std.sync.Channel<Nova>
-    priv vagas: std.sync.Channel<u8>
+    /// New transactions waiting for a batch, and the slots for whoever stores batches.
+    priv fresh_requests: std.sync.Channel<Fresh>
+    priv slots: std.sync.Channel<u8>
 }
 
-struct Nova { pedido: str, resposta: std.sync.Sink<Resposta> }
-struct Resposta { ok: bool, texto: str }
+struct Fresh { request: str, reply: std.sync.Sink<Reply> }
+struct Reply { ok: bool, text: str }
 
-/// Um lote grava enquanto o seguinte se forma.
-priv const LOTES_SIMULTANEOS: u64 = 2
-priv const MAX_LOTE: u64 = 500
+/// One batch is stored while the next one forms.
+priv const CONCURRENT_BATCHES: u64 = 2
+priv const MAX_BATCH: u64 = 500
 
 pub bundle Io = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 
-pub fn Pool.abrir(url: str, n: u64) -> Pool needs { Io } fails { pg.Error } {
+pub fn Pool.open(url: str, n: u64) -> Pool needs { Io } fails { pg.Error } {
     let config = pg.Config.from_url(url)?
-    let livres = std.sync.Channel.new<pg.Conn>(n)
-    errdefer std.sync.Channel.close_drain(move livres, { move c => c.close() })
-    for _ in 0..n { devolver(livres, pg.connect(config)?) }
-    let vagas = std.sync.Channel.new<u8>(LOTES_SIMULTANEOS)
-    for _ in 0..LOTES_SIMULTANEOS { let _ = vagas.try_send(0) }
-    Pool { livres, config, novas: std.sync.Channel.unbounded<Nova>(), vagas }
+    let idle = std.sync.Channel.new<pg.Conn>(n)
+    errdefer std.sync.Channel.close_drain(move idle, { move c => c.close() })
+    for _ in 0..n { give_back(idle, pg.connect(config)?) }
+    let slots = std.sync.Channel.new<u8>(CONCURRENT_BATCHES)
+    for _ in 0..CONCURRENT_BATCHES { let _ = slots.try_send(0) }
+    Pool { idle, config, fresh_requests: std.sync.Channel.unbounded<Fresh>(), slots }
 }
 
-/// A fila tem lugar para todas as conexões, então só recusa uma quando já foi fechada.
-priv fn devolver(livres: std.sync.Channel<pg.Conn>, move c: pg.Conn) needs { Io } {
-    match livres.try_send(move c) {
+/// The queue has room for every connection, so it only refuses one after being closed.
+priv fn give_back(idle: std.sync.Channel<pg.Conn>, move c: pg.Conn) needs { Io } {
+    match idle.try_send(move c) {
         .Ok(_) => {}
         .Err(.Full { item }) => item.close(),
         .Err(.Closed { item }) => item.close(),
     }
 }
 
-pub fn Pool.fechar(move p: Pool) needs { Io } {
-    let Pool { livres, novas, vagas, .. } = move p
-    std.sync.Channel.close_drain(move livres, { move c => c.close() })
-    std.sync.Channel.close_drain(move novas, { move n => n.resposta.release() })
-    vagas.release()
+pub fn Pool.close(move p: Pool) needs { Io } {
+    let Pool { idle, fresh_requests, slots, .. } = move p
+    std.sync.Channel.close_drain(move idle, { move c => c.close() })
+    std.sync.Channel.close_drain(move fresh_requests, { move n => n.reply.release() })
+    slots.release()
 }
 
-/// Cria uma transação junto com as que outras tarefas pediram ao mesmo tempo. Cada gravação em disco
-/// custa caro, e um lote paga só uma. Quem encontra uma vaga grava por todos os que esperam.
-priv fn Pool.criar(p: Pool, pedido: str) -> str needs { Io } fails { core.ports.Indisponivel } {
-    let retorno = std.sync.Channel.new<Resposta>(1)
-    defer retorno.release()
-    let enviada = p.novas.send(Nova { pedido: pedido.clone(), resposta: retorno.sink() })
-    match move enviada {
+/// Creates a transaction together with those other tasks asked for at the same time. Each disk write
+/// is expensive, and a batch pays for only one. Whoever finds a slot stores for everyone waiting.
+priv fn Pool.create(p: Pool, request: str) -> str needs { Io } fails { core.ports.Unavailable } {
+    let inbox = std.sync.Channel.new<Reply>(1)
+    defer inbox.release()
+    let sent = p.fresh_requests.send(Fresh { request: request.clone(), reply: inbox.sink() })
+    match move sent {
         .Ok(_) => {}
-        .Err(.Full { item }) => recusar(move item),
-        .Err(.Closed { item }) => recusar(move item),
+        .Err(.Full { item }) => refuse(move item),
+        .Err(.Closed { item }) => refuse(move item),
     }
-    // A fila é conferida depois de devolver a vaga: ninguém entra nela sem que alguém a grave.
-    while p.novas.len() > 0 {
-        let .Ok(_) = p.vagas.try_recv() else { break }
-        p.gravar_lote()
-        let _ = p.vagas.try_send(0)
+    // The queue is checked after giving the slot back: nothing enters it without someone to store it.
+    while p.fresh_requests.len() > 0 {
+        let .Ok(_) = p.slots.try_recv() else { break }
+        p.store_batch()
+        let _ = p.slots.try_send(0)
     }
-    let r = retorno.recv() ?? fail indisponivel("lote perdido")
-    if !r.ok { fail indisponivel(r.texto) }
-    r.texto
+    let r = inbox.recv() ?? fail unavailable("batch lost")
+    if !r.ok { fail unavailable(r.text) }
+    r.text
 }
 
-priv fn recusar(move n: Nova) {
-    let Nova { resposta, .. } = move n
-    let _ = resposta.send(Resposta { ok: false, texto: "pool fechado" })
-    resposta.release()
+priv fn refuse(move n: Fresh) {
+    let Fresh { reply, .. } = move n
+    let _ = reply.send(Reply { ok: false, text: "pool closed" })
+    reply.release()
 }
 
-priv fn Pool.gravar_lote(p: Pool) needs { Io } {
-    let pedidos: Vec<str> = []
-    let esperando = Vec.new_linear<std.sync.Sink<Resposta>>()
-    while pedidos.len() < MAX_LOTE {
-        let .Ok(n) = p.novas.try_recv() else { break }
-        let Nova { pedido, resposta } = move n
-        pedidos.push(pedido)
-        esperando.push_linear(move resposta)
+priv fn Pool.store_batch(p: Pool) needs { Io } {
+    let requests: Vec<str> = []
+    let waiting = Vec.new_linear<std.sync.Sink<Reply>>()
+    while requests.len() < MAX_BATCH {
+        let .Ok(n) = p.fresh_requests.try_recv() else { break }
+        let Fresh { request, reply } = move n
+        requests.push(request)
+        waiting.push_linear(move reply)
     }
-    if !pedidos.is_empty() {
-        let feitas = try criar_todas(p, "[${std.text.join(pedidos, ",")}]")
+    if !requests.is_empty() {
+        let results = try create_all(p, "[${std.text.join(requests, ",")}]")
         let i: u64 = 0
-        for s in esperando {
-            let _ = s.send(match feitas {
-                .Ok(xs) => Resposta { ok: true, texto: xs[i].clone() },
-                .Err(e) => Resposta { ok: false, texto: e.detalhe.clone() },
+        for s in waiting {
+            let _ = s.send(match results {
+                .Ok(xs) => Reply { ok: true, text: xs[i].clone() },
+                .Err(e) => Reply { ok: false, text: e.detail.clone() },
             })
             i = i + 1
         }
     }
-    esperando.drain_with({ move s => s.release() })
+    waiting.drain_with({ move s => s.release() })
 }
 
-priv fn criar_todas(p: Pool, pedidos: str) -> Vec<str> needs { Io } fails { core.ports.Indisponivel } {
-    ler<Vec<str>>(p.texto("SELECT criar_transacoes($1::json)", [pg.Param.text(pedidos)])?)?
+priv fn create_all(p: Pool, requests: str) -> Vec<str> needs { Io } fails { core.ports.Unavailable } {
+    read<Vec<str>>(p.text("SELECT create_transactions($1::json)", [pg.Param.text(requests)])?)?
 }
 
-/// Executa uma consulta que devolve um único texto.
-pub fn Pool.texto(p: Pool, sql: str, params: [pg.Param]) -> str needs { Io } fails { core.ports.Indisponivel } {
-    let c = p.livres.recv() ?? fail indisponivel("pool fechado")
+/// Runs a query that returns a single text value.
+pub fn Pool.text(p: Pool, sql: str, params: [pg.Param]) -> str needs { Io } fails { core.ports.Unavailable } {
+    let c = p.idle.recv() ?? fail unavailable("pool closed")
     let r = try c.query(sql, params, std.hash.xxh64(sql, 0), .Auto)
-    // Uma conexão com erro pode ter resposta pela metade: troca por uma nova.
+    // A failed connection may hold half a reply: replace it with a new one.
     if r is .Err(e) {
-        let detalhe = "$e"
-        let nova = try pg.connect(p.config)
-        if move nova is .Ok(outra) {
+        let detail = "$e"
+        let fresh = try pg.connect(p.config)
+        if move fresh is .Ok(other) {
             c.close()
-            c = move outra
+            c = move other
         }
-        devolver(p.livres, move c)
-        fail indisponivel(detalhe)
+        give_back(p.idle, move c)
+        fail unavailable(detail)
     }
-    devolver(p.livres, move c)
+    give_back(p.idle, move c)
     let .Ok(res) = r else { return "" }
     if res.rows.is_empty() || res.rows[0].is_empty() { return "" }
     match res.rows[0][0] {
-        .Some(b) => std.bytes.to_str(b) ?? fail indisponivel("texto inválido"),
+        .Some(b) => std.bytes.to_str(b) ?? fail unavailable("invalid text"),
         .None => "",
     }
 }
 
-priv fn indisponivel(detalhe: str) -> core.ports.Indisponivel {
-    core.ports.Indisponivel { recurso: "postgres", detalhe: detalhe.clone() }
+priv fn unavailable(detail: str) -> core.ports.Unavailable {
+    core.ports.Unavailable { resource: "postgres", detail: detail.clone() }
 }
 
-priv fn ler<T: std.Json>(texto: str) -> T fails { core.ports.Indisponivel } {
-    std.json.decode<T>(texto) ?? fail indisponivel("JSON inesperado do banco")
+priv fn read<T: std.Json>(text: str) -> T fails { core.ports.Unavailable } {
+    std.json.decode<T>(text) ?? fail unavailable("unexpected JSON from the database")
 }
 
-priv const BUSCAR: str = "SELECT coalesce(json_agg(row_to_json(t)), '[]') FROM (SELECT id, id_original, tipo, direcao, conta, contra_conta, valor, devolvido, pagador, recebedor, chave, estado, motivo, criada_em FROM transacoes WHERE id IN (SELECT json_array_elements_text($1::json))) t"
-priv const CONTAS: str = "SELECT coalesce(json_agg(c), '[]') FROM contas c JOIN json_to_recordset($1::json) AS x(agencia text, conta text) USING (agencia, conta)"
+priv const FETCH: str = "SELECT coalesce(json_agg(row_to_json(t)), '[]') FROM (SELECT id, original_id, kind, direction, account, counter_account, amount, refunded, payer, payee, key, state, reason, created_at FROM transactions WHERE id IN (SELECT json_array_elements_text($1::json))) t"
+priv const ACCOUNTS: str = "SELECT coalesce(json_agg(c), '[]') FROM accounts c JOIN json_to_recordset($1::json) AS x(branch text, account text) USING (branch, account)"
 
-priv fn buscar_linhas(p: Pool, ids: [str]) -> Vec<core.domain.Transacao> needs { Io } fails { core.ports.Indisponivel } {
-    let achadas = ler<Vec<Linha>>(p.texto(BUSCAR, [pg.Param.text(std.json.encode(ids.to_vec()))])?)?
-    achadas.map({ l => transacao(l) })
+priv fn fetch_rows(p: Pool, ids: [str]) -> Vec<core.domain.Transaction> needs { Io } fails { core.ports.Unavailable } {
+    let found = read<Vec<Row>>(p.text(FETCH, [pg.Param.text(std.json.encode(ids.to_vec()))])?)?
+    found.map({ l => transaction(l) })
 }
 
-priv fn cliente(ispb: str, c: Cliente) -> core.domain.Conta {
-    core.domain.Conta {
+priv fn customer(ispb: str, c: Customer) -> core.domain.Account {
+    core.domain.Account {
         id: c.id
-        parte: core.domain.Parte { ispb: ispb.clone(), agencia: c.agencia.clone(), conta: c.conta.clone(), documento: c.documento.clone(), nome: c.nome.clone() }
-        ativa: c.ativa
+        party: core.domain.Party { ispb: ispb.clone(), branch: c.branch.clone(), account: c.account.clone(), document: c.document.clone(), name: c.name.clone() }
+        active: c.active
     }
 }
 
-pub layer adapters.postgres.Transacoes(pool: Pool, ispb: str): core.ports.Transacoes needs { Io } {
-    fn criar(t: core.domain.Transacao, chave_idempotencia: str) -> core.ports.Criacao fails { core.ports.Indisponivel } {
-        let r = pool.criar(std.json.encode(Pedido { dados: linha(t), chave: chave_idempotencia.clone() }))?
-        if r.is_empty() { return .Nova }
-        if r == "EXCEDE" { return .ExcedeOriginal }
-        let antes = buscar_linhas(pool, [r])?
-        .Repetida(antes[0].clone())
+pub layer adapters.postgres.Transactions(pool: Pool, ispb: str): core.ports.Transactions needs { Io } {
+    fn create(t: core.domain.Transaction, idempotency_key: str) -> core.ports.Creation fails { core.ports.Unavailable } {
+        let r = pool.create(std.json.encode(Request { data: row(t), key: idempotency_key.clone() }))?
+        if r.is_empty() { return .Fresh }
+        if r == "EXCEEDS" { return .ExceedsOriginal }
+        let previous = fetch_rows(pool, [r])?
+        .Repeated(previous[0].clone())
     }
 
-    fn buscar(ids: [str]) -> Vec<core.domain.Transacao> fails { core.ports.Indisponivel } { buscar_linhas(pool, ids)? }
+    fn fetch(ids: [str]) -> Vec<core.domain.Transaction> fails { core.ports.Unavailable } { fetch_rows(pool, ids)? }
 
-    fn registrar(xs: [core.domain.Transacao]) -> Vec<core.domain.Transacao> fails { core.ports.Indisponivel } {
-        let _ = pool.texto("SELECT registrar_transacoes($1::json)", [pg.Param.text(std.json.encode(xs.to_vec().map({ t => linha(t) })))])?
-        buscar_linhas(pool, xs.to_vec().map({ t => t.id.clone() }))?
+    fn record(xs: [core.domain.Transaction]) -> Vec<core.domain.Transaction> fails { core.ports.Unavailable } {
+        let _ = pool.text("SELECT record_transactions($1::json)", [pg.Param.text(std.json.encode(xs.to_vec().map({ t => row(t) })))])?
+        fetch_rows(pool, xs.to_vec().map({ t => t.id.clone() }))?
     }
 
-    fn avancar(xs: [core.ports.Mudanca]) fails { core.ports.Indisponivel } {
-        let dados = xs.to_vec().map({ m => Avanco { id: m.id.clone(), estado: numero_do_estado(m.estado), motivo: m.motivo.clone() } })
-        let _ = pool.texto("SELECT avancar_transacoes($1::json)", [pg.Param.text(std.json.encode(dados))])?
+    fn advance(xs: [core.ports.Change]) fails { core.ports.Unavailable } {
+        let data = xs.to_vec().map({ m => Advance { id: m.id.clone(), state: state_number(m.state), reason: m.reason.clone() } })
+        let _ = pool.text("SELECT advance_transactions($1::json)", [pg.Param.text(std.json.encode(data))])?
     }
 
-    fn conta(id: u64) -> Option<core.domain.Conta> fails { core.ports.Indisponivel } {
-        let r = pool.texto("SELECT row_to_json(c) FROM contas c WHERE id = $1::bigint", [pg.Param.text("$id")])?
+    fn account(id: u64) -> Option<core.domain.Account> fails { core.ports.Unavailable } {
+        let r = pool.text("SELECT row_to_json(c) FROM accounts c WHERE id = $1::bigint", [pg.Param.text("$id")])?
         if r.is_empty() { return .None }
-        .Some(cliente(ispb, ler<Cliente>(r)?))
+        .Some(customer(ispb, read<Customer>(r)?))
     }
 
-    fn contas(partes: [core.domain.Parte]) -> Vec<Option<core.domain.Conta>> fails { core.ports.Indisponivel } {
-        let chaves = partes.to_vec().map({ p => Agencia { agencia: p.agencia.clone(), conta: p.conta.clone() } })
-        let achadas = ler<Vec<Cliente>>(pool.texto(CONTAS, [pg.Param.text(std.json.encode(chaves))])?)?
-        let por_numero = Map.new<str, core.domain.Conta>()
-        for c in achadas { por_numero.insert("${c.agencia}/${c.conta}", cliente(ispb, c)) }
-        partes.to_vec().map({ p => por_numero.lookup("${p.agencia}/${p.conta}") })
+    fn accounts(parties: [core.domain.Party]) -> Vec<Option<core.domain.Account>> fails { core.ports.Unavailable } {
+        let keys = parties.to_vec().map({ p => BranchAccount { branch: p.branch.clone(), account: p.account.clone() } })
+        let found = read<Vec<Customer>>(pool.text(ACCOUNTS, [pg.Param.text(std.json.encode(keys))])?)?
+        let by_number = Map.new<str, core.domain.Account>()
+        for c in found { by_number.insert("${c.branch}/${c.account}", customer(ispb, c)) }
+        parties.to_vec().map({ p => by_number.lookup("${p.branch}/${p.account}") })
     }
 }

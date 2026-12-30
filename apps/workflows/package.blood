@@ -1,4 +1,4 @@
-/// Fluxos longos no Temporal: Pix sem resposta e conciliação. O Pix normal não depende deste programa.
+/// Long flows on Temporal: unanswered Pix and reconciliation. A normal Pix does not depend on this program.
 Package {
     name: "workflows"
     entry: "workflows.main"

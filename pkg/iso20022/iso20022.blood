@@ -1,118 +1,118 @@
-/// Mensagens do SPI: ordem de pagamento (pacs.008), devolução (pacs.004) e situação (pacs.002).
-/// A ordem dos campos segue os XSD do Catálogo de Serviços do SFN 5.13.2.
+/// SPI messages: payment order (pacs.008), refund (pacs.004) and status (pacs.002).
+/// Field order follows the XSDs of the SFN Service Catalog 5.13.2.
 namespace iso20022
 
-/// Limite do catálogo para mensagens prioritárias.
-pub const MAX_TRANSACOES: u64 = 10
+/// Catalog limit for priority messages.
+pub const MAX_TRANSACTIONS: u64 = 10
 pub const ISPB_SPI: str = "00038166"
 
 @derive(Eq, Show)
-pub struct Cabecalho { pub de: str, pub para: str, pub id: str, pub criada_em: std.time.Timestamp }
+pub struct Header { pub sender: str, pub receiver: str, pub id: str, pub created_at: std.time.Timestamp }
 
-/// Pagador ou recebedor.
+/// Payer or payee.
 @derive(Eq, Show)
-pub struct Parte {
+pub struct Party {
     pub ispb: str
-    pub agencia: str
-    pub conta: str
-    pub documento: str
-    pub nome: str = ""
+    pub branch: str
+    pub account: str
+    pub document: str
+    pub name: str = ""
 }
 
 @derive(Eq, Show)
-pub struct Ordem {
+pub struct Order {
     pub id: str
-    /// Em centavos.
-    pub valor: u64
-    pub aceita_em: std.time.Timestamp
-    pub pagador: Parte
-    pub recebedor: Parte
-    /// Chave Pix; vazia quando os dados da conta foram digitados.
-    pub chave: str = ""
+    /// In cents.
+    pub amount: u64
+    pub accepted_at: std.time.Timestamp
+    pub payer: Party
+    pub payee: Party
+    /// Pix key; empty when the account details were typed in.
+    pub key: str = ""
 }
 
 @derive(Eq, Show)
-pub struct Devolucao {
+pub struct Refund {
     pub id: str
-    pub id_original: str
-    pub valor: u64
-    pub ispb_devolvedor: str
-    pub ispb_recebedor: str
-    pub motivo: str = "MD06"
+    pub original_id: str
+    pub amount: u64
+    pub refunder_ispb: str
+    pub payee_ispb: str
+    pub reason: str = "MD06"
 }
 
 @derive(Copy, Eq)
-pub enum Codigo {
-    /// Aceita pelo PSP recebedor.
+pub enum Code {
+    /// Accepted by the payee's PSP.
     ACSP
-    /// Liquidada; aviso ao PSP recebedor.
+    /// Settled; notice to the payee's PSP.
     ACCC
-    /// Liquidada; aviso ao PSP pagador.
+    /// Settled; notice to the payer's PSP.
     ACSC
     RJCT
 }
 
-impl std.Show for Codigo {
-    fn show(c: Codigo, mut out: str) {
+impl std.Show for Code {
+    fn show(c: Code, mut out: str) {
         out.push(match c { .ACSP => "ACSP", .ACCC => "ACCC", .ACSC => "ACSC", .RJCT => "RJCT" })
     }
 }
 
 @derive(Eq, Show)
-pub struct Situacao {
-    /// IdFimAFim do Pix ou IdDevolucao da devolução.
+pub struct Status {
+    /// EndToEndId of the Pix or ReturnId of the refund.
     pub id: str
-    /// IdFimAFim do Pix devolvido; vazio quando a situação é do próprio Pix.
-    pub id_original: str = ""
-    pub codigo: Codigo
-    pub motivo: str = ""
+    /// EndToEndId of the refunded Pix; empty when the status is about the Pix itself.
+    pub original_id: str = ""
+    pub code: Code
+    pub reason: str = ""
 }
 
 @derive(Eq, Show)
-pub enum Corpo { Ordens(Vec<Ordem>), Devolucoes(Vec<Devolucao>), Situacoes(Vec<Situacao>) }
+pub enum Body { Orders(Vec<Order>), Refunds(Vec<Refund>), Statuses(Vec<Status>) }
 
 @derive(Eq, Show)
-pub struct Mensagem { pub cabecalho: Cabecalho, pub corpo: Corpo }
+pub struct Message { pub header: Header, pub body: Body }
 
 @derive(Eq, Show)
-pub struct Invalida { pub motivo: str }
+pub struct Invalid { pub reason: str }
 
-/// Quantidade de operações, que o SPI usa no controle de tráfego.
-pub fn Mensagem.operacoes(m: Mensagem) -> u64 {
-    match m.corpo {
-        .Ordens(xs) => xs.len(),
-        .Devolucoes(xs) => xs.len(),
-        .Situacoes(xs) => xs.len(),
+/// Number of operations, which the SPI uses for traffic control.
+pub fn Message.operations(m: Message) -> u64 {
+    match m.body {
+        .Orders(xs) => xs.len(),
+        .Refunds(xs) => xs.len(),
+        .Statuses(xs) => xs.len(),
     }
 }
 
-/// `123456` centavos vira `1234.56`.
-pub fn formatar_valor(centavos: u64) -> str {
-    let resto = centavos % 100
-    let zero = if resto < 10 { "0" } else { "" }
-    "${centavos / 100}.$zero$resto"
+/// `123456` cents becomes `1234.56`.
+pub fn format_amount(cents: u64) -> str {
+    let remainder = cents % 100
+    let zero = if remainder < 10 { "0" } else { "" }
+    "${cents / 100}.$zero$remainder"
 }
 
-pub fn ler_valor(s: str) -> u64 fails { Invalida } {
-    let partes = s.split(".")
-    if partes.len() > 2 || partes[0].is_empty() { fail Invalida { motivo: "valor" } }
-    let inteiros = numero(partes[0])?
-    let centavos: u64 = 0
-    if partes.len() == 2 {
-        centavos = match partes[1].len() {
-            1 => numero(partes[1])? * 10,
-            2 => numero(partes[1])?,
-            _ => fail Invalida { motivo: "valor" },
+pub fn parse_amount(s: str) -> u64 fails { Invalid } {
+    let parts = s.split(".")
+    if parts.len() > 2 || parts[0].is_empty() { fail Invalid { reason: "amount" } }
+    let whole = number(parts[0])?
+    let cents: u64 = 0
+    if parts.len() == 2 {
+        cents = match parts[1].len() {
+            1 => number(parts[1])? * 10,
+            2 => number(parts[1])?,
+            _ => fail Invalid { reason: "amount" },
         }
     }
-    if inteiros > 9_999_999_999_999_999 { fail Invalida { motivo: "valor" } }
-    inteiros * 100 + centavos
+    if whole > 9_999_999_999_999_999 { fail Invalid { reason: "amount" } }
+    whole * 100 + cents
 }
 
-priv fn numero(s: str) -> u64 fails { Invalida } { std.num.parse_u64(s) ?? fail Invalida { motivo: "número" } }
+priv fn number(s: str) -> u64 fails { Invalid } { std.num.parse_u64(s) ?? fail Invalid { reason: "number" } }
 
-/// `AAAA-MM-DDThh:mm:ss.sssZ`, o único formato que o catálogo aceita.
-pub fn formatar_data(t: std.time.Timestamp) -> str {
+/// `YYYY-MM-DDThh:mm:ss.sssZ`, the only format the catalog accepts.
+pub fn format_date(t: std.time.Timestamp) -> str {
     let ms = (t.ns / 1_000_000) % 1_000
     let zeros = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
     let base = std.time.format_civil(std.time.utc(t), "%Y-%m-%dT%H:%M:%S")

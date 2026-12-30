@@ -1,0 +1,305 @@
+/// SPI rules, with no network or clock: the caller supplies the time in milliseconds.
+/// The life of an operation: accept, reserve in the payer's PI account, hear from the payee, settle.
+namespace spi_sim
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Reserving, Awaiting, Closing, Settled, Rejected }
+
+/// What the SPI delivers to a PSP.
+@derive(Eq, Show)
+pub enum Notice { Order(iso20022.Order), Refund(iso20022.Refund), Status(iso20022.Status) }
+
+@derive(Eq, Show)
+pub struct Operation {
+    pub id: str
+    pub original_id: str = ""
+    pub payer: str
+    pub payee: str
+    pub amount: u64
+    pub phase: Phase = .Reserving
+    pub reason: str = ""
+    pub since: u64
+    pub request: Notice
+}
+
+/// Simulated failures, as a percentage of operations. The seed picks which ones.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    pub reject: u64 = 0
+    pub duplicate: u64 = 0
+    pub no_reply: u64 = 0
+    pub delay_ms: u64 = 0
+    pub deadline_ms: u64 = 30_000
+    pub seed: u64 = 1
+    /// Applies Bacen's send limit.
+    pub throttle: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Outcome { pub id: str, pub post: bool, pub reason: str = "" }
+
+struct Stream { ispb: str, seq: u64 = 0, batch: Vec<icom.Item> = [], last_seen: u64 }
+struct Bucket { tokens: f64, updated_at: u64 }
+
+pub struct State {
+    priv rules: Rules
+    /// PSPs played by the simulator itself. They accept everything, except what the reject draw picks.
+    priv virtuals: Vec<str>
+    /// The real PSP, which reads the ICOM.
+    priv connected: str
+    priv operations: Map<str, Operation>
+    priv queue: std.VecDeque<Notice>
+    priv expired: std.VecDeque<Vec<icom.Item>>
+    priv streams: Map<str, Stream>
+    priv buckets: Map<str, Bucket>
+    priv schedule: std.VecDeque<(u64, Outcome)>
+    priv unsettled: std.VecDeque<(u64, str)>
+    priv next_stream: u64
+}
+
+pub const TOKENS_MAX: f64 = 3750.0
+pub const TOKENS_PER_SECOND: f64 = 750.0
+priv const STREAM_IDLE_MS: u64 = 5_000
+
+pub fn State.new(rules: Rules, connected: str, virtuals: [str]) -> State {
+    State {
+        rules, connected: connected.clone(), virtuals: virtuals.to_vec()
+        operations: Map.new<str, Operation>(), queue: std.VecDeque.new<Notice>(), expired: std.VecDeque.new<Vec<icom.Item>>()
+        streams: Map.new<str, Stream>(), buckets: Map.new<str, Bucket>()
+        schedule: std.VecDeque.new<(u64, Outcome)>(), unsettled: std.VecDeque.new<(u64, str)>(), next_stream: 1
+    }
+}
+
+/// Tokens spent by a message: one per operation in orders, a fifth of that in statuses.
+pub fn cost(m: iso20022.Message) -> f64 {
+    match m.body {
+        .Statuses(xs) => xs.len().to_f64() * 0.2,
+        .Orders(xs) => xs.len().to_f64(),
+        .Refunds(xs) => xs.len().to_f64(),
+    }
+}
+
+/// Takes tokens from the PSP's bucket. Returns how many seconds to wait when there are not enough.
+pub fn State.spend(mut e: State, ispb: str, tokens: f64, now: u64) -> Option<u64> {
+    if !e.rules.throttle { return .None }
+    let b = e.buckets.lookup(ispb) ?? Bucket { tokens: TOKENS_MAX, updated_at: now }
+    if now > b.updated_at {
+        b.tokens = std.num.min(b.tokens + (now - b.updated_at).to_f64() * TOKENS_PER_SECOND / 1000.0, TOKENS_MAX)
+        b.updated_at = now
+    }
+    let missing = tokens - b.tokens
+    if missing <= 0.0 { b.tokens = b.tokens - tokens }
+    e.buckets.insert(ispb.clone(), b)
+    if missing <= 0.0 { .None } else { .Some((missing / TOKENS_PER_SECOND).to_u64() + 1) }
+}
+
+priv fn State.drawn(e: State, tag: str, id: str, pct: u64) -> bool { pct > 0 && std.hash.xxh64("$tag:$id", e.rules.seed) % 100 < pct }
+
+priv fn State.virtual(e: State, ispb: str) -> bool { e.virtuals.contains(ispb) }
+
+/// Delivers a notice. Only the connected PSP reads; the virtual ones do not need to.
+priv fn State.notify(mut e: State, ispb: str, a: Notice) {
+    if ispb == e.connected { e.queue.push_back(a.clone()) }
+}
+
+/// Handles a message received from the PSP `sender`. New operations go into `reserve`; answers from
+/// payees go into `to_close`.
+pub fn State.accept(mut e: State, sender: str, m: iso20022.Message, now: u64, mut reserve: Vec<Operation>, mut to_close: Vec<Outcome>) {
+    match m.body {
+        .Orders(xs) => for x in xs {
+            e.open_operation(sender, Operation { id: x.id.clone(), payer: x.payer.ispb.clone(), payee: x.payee.ispb.clone(), amount: x.amount, since: now, request: .Order(x.clone()) }, mut reserve)
+        }
+        .Refunds(xs) => for x in xs {
+            e.open_operation(sender, Operation { id: x.id.clone(), original_id: x.original_id.clone(), payer: x.refunder_ispb.clone(), payee: x.payee_ispb.clone(), amount: x.amount, since: now, request: .Refund(x.clone()) }, mut reserve)
+        }
+        .Statuses(xs) => for x in xs { e.respond(sender, x, mut to_close) }
+    }
+}
+
+priv fn State.open_operation(mut e: State, sender: str, x: Operation, mut reserve: Vec<Operation>) {
+    if e.operations.lookup(x.id) is .Some(previous) {
+        // A repeat: the same answer as before, or silence while there is no outcome.
+        if previous.request != x.request { e.notify(sender, status(x, .RJCT, "ED05")) }
+        else if previous.phase == .Settled { e.notify(sender, status(previous, .ACSC, "")) }
+        else if previous.phase == .Rejected { e.notify(sender, status(previous, .RJCT, previous.reason)) }
+        return
+    }
+    let reason = e.validate(sender, x)
+    if reason.is_empty() {
+        e.unsettled.push_back((x.since + e.rules.deadline_ms, x.id.clone()))
+        reserve.push(x.clone())
+        e.operations.insert(x.id.clone(), x.clone())
+    } else {
+        e.operations.insert(x.id.clone(), Operation { phase: .Rejected, reason: reason.clone(), ..x.clone() })
+        e.notify(sender, status(x, .RJCT, reason))
+    }
+}
+
+priv fn State.validate(e: State, sender: str, x: Operation) -> str {
+    let letter: u8 = if x.original_id.is_empty() { 69 } else { 68 }
+    if !iso20022.valid_id(x.id, letter) { return "FF08" }
+    if x.payer != sender { return "ED05" }
+    if x.amount == 0 { return "AM01" }
+    if x.payer == x.payee { return "AG12" }
+    if x.payee != e.connected && !e.virtual(x.payee) { return "RC10" }
+    ""
+}
+
+priv fn status(x: Operation, code: iso20022.Code, reason: str) -> Notice {
+    .Status(iso20022.Status { id: x.id.clone(), original_id: x.original_id.clone(), code, reason: reason.clone() })
+}
+
+/// Result of the reservation in the payer's PI account.
+pub fn State.reserved(mut e: State, id: str, ok: bool, now: u64, mut to_close: Vec<Outcome>) {
+    let .Some(x) = e.operations.lookup(id) else { return }
+    if x.phase != .Reserving { return }
+    if !ok {
+        e.finalize(id, false, "AM04")
+        return
+    }
+    x.phase = .Awaiting
+    if e.virtual(x.payee) {
+        let refuse = e.drawn("reject", id, e.rules.reject)
+        let d = Outcome { id: id.clone(), post: !refuse, reason: if refuse { "AC03" } else { "" } }
+        if e.rules.delay_ms == 0 {
+            x.phase = .Closing
+            to_close.push(d)
+        } else {
+            e.schedule.push_back((now + e.rules.delay_ms, d))
+        }
+    } else {
+        e.notify(x.payee, x.request)
+        if e.drawn("duplicate", id, e.rules.duplicate) { e.notify(x.payee, x.request) }
+    }
+    e.operations.insert(id.clone(), x)
+}
+
+/// Answer from the payee's PSP.
+priv fn State.respond(mut e: State, sender: str, s: iso20022.Status, mut to_close: Vec<Outcome>) {
+    let .Some(x) = e.operations.lookup(s.id) else { return }
+    if x.payee != sender { return }
+    match x.phase {
+        .Awaiting => {
+            to_close.push(Outcome { id: s.id.clone(), post: s.code == .ACSP, reason: s.reason.clone() })
+            e.operations.insert(s.id.clone(), Operation { phase: .Closing, ..x })
+        }
+        // Late or repeated: the existing outcome stands.
+        .Settled => e.notify(sender, status(x, .ACCC, "")),
+        .Rejected => if s.code == .ACSP { e.notify(sender, status(x, .RJCT, x.reason)) }
+        _ => {}
+    }
+}
+
+/// Scheduled answers that are due, and operations the payee did not answer in time (AB03).
+pub fn State.expire(mut e: State, now: u64, mut to_close: Vec<Outcome>) {
+    while e.schedule.front() is .Some(p) && p.0 <= now {
+        if e.schedule.pop_front() is .Some((_, d)) { e.close_if_open(d, mut to_close) }
+    }
+    while e.unsettled.front() is .Some(p) && p.0 <= now {
+        if e.unsettled.pop_front() is .Some((_, id)) { e.close_if_open(Outcome { id, post: false, reason: "AB03" }, mut to_close) }
+    }
+    let stopped: Vec<str> = []
+    for (token, f) in e.streams.entries() {
+        if f.last_seen + STREAM_IDLE_MS <= now {
+            if !f.batch.is_empty() { e.expired.push_back(f.batch.clone()) }
+            stopped.push(token.clone())
+        }
+    }
+    for token in stopped { let _ = e.streams.remove(token) }
+}
+
+priv fn State.close_if_open(mut e: State, d: Outcome, mut to_close: Vec<Outcome>) {
+    let .Some(x) = e.operations.lookup(d.id) else { return }
+    if x.phase != .Awaiting { return }
+    to_close.push(d.clone())
+    e.operations.insert(d.id.clone(), Operation { phase: .Closing, ..x })
+}
+
+/// Records the outcome already applied to the PI accounts and notifies both PSPs, payee first.
+pub fn State.finalize(mut e: State, id: str, posted: bool, reason: str) {
+    let .Some(x) = e.operations.lookup(id) else { return }
+    if x.phase == .Settled || x.phase == .Rejected { return }
+    x.phase = if posted { .Settled } else { .Rejected }
+    x.reason = reason.clone()
+    e.operations.insert(id.clone(), x.clone())
+    // A simulated failure: the outcome exists, but the notice is lost until someone resends the operation.
+    if e.drawn("silence", id, e.rules.no_reply) { return }
+    let times: u64 = if e.drawn("duplicate", id, e.rules.duplicate) { 2 } else { 1 }
+    for _ in 0..times {
+        if posted {
+            e.notify(x.payee, status(x, .ACCC, ""))
+            e.notify(x.payer, status(x, .ACSC, ""))
+        } else {
+            if reason == "AB03" { e.notify(x.payee, status(x, .RJCT, reason)) }
+            e.notify(x.payer, status(x, .RJCT, reason))
+        }
+    }
+}
+
+pub enum Pulled {
+    /// Nothing to deliver for now.
+    Empty
+    /// A batch already assembled and not yet confirmed.
+    Ready { next: str, items: Vec<icom.Item> }
+    /// New notices. The caller assembles the messages and stores them with `deliver`.
+    Fresh(Vec<Notice>)
+    /// Stream closed or unknown.
+    Closed
+}
+
+/// Opens a read stream and returns its first path.
+pub fn State.open(mut e: State, ispb: str, now: u64) -> str {
+    let id = "${e.next_stream}"
+    e.next_stream = e.next_stream + 1
+    e.streams.insert(id.clone(), Stream { ispb: ispb.clone(), last_seen: now })
+    "$id-0"
+}
+
+priv fn parse_token(token: str) -> (str, u64) {
+    let p = token.split("-")
+    if p.len() != 2 { return ("", 0) }
+    (p[0].clone(), std.num.parse_u64(p[1]) ?? 0)
+}
+
+/// Pulling the next path confirms the previous batch. Pulling the same path again repeats the batch.
+pub fn State.pull(mut e: State, ispb: str, token: str, now: u64) -> Pulled {
+    let (id, seq) = parse_token(token)
+    let .Some(f) = e.streams.lookup(id) else { return .Closed }
+    if f.ispb != ispb || seq > f.seq || seq + 1 < f.seq { return .Closed }
+    f.last_seen = now
+    if seq + 1 == f.seq {
+        e.streams.insert(id.clone(), f.clone())
+        return .Ready { next: "$id-${f.seq}", items: f.batch }
+    }
+    f.batch = []
+    if ispb == e.connected && e.expired.pop_front() is .Some(items) {
+        f.batch = items.clone()
+        f.seq = seq + 1
+        e.streams.insert(id.clone(), f)
+        return .Ready { next: "$id-${seq + 1}", items }
+    }
+    e.streams.insert(id, f)
+    if ispb != e.connected || e.queue.is_empty() { return .Empty }
+    let notices: Vec<Notice> = []
+    while notices.len() < icom.MAX_MESSAGES * iso20022.MAX_TRANSACTIONS - 20 {
+        if e.queue.pop_front() is .Some(a) { notices.push(a) } else { break }
+    }
+    .Fresh(notices)
+}
+
+/// Keeps the assembled batch until the PSP confirms it.
+pub fn State.deliver(mut e: State, token: str, items: [icom.Item], now: u64) -> str {
+    let (id, seq) = parse_token(token)
+    let f = e.streams.lookup(id) ?? Stream { ispb: e.connected.clone(), last_seen: now }
+    f.batch = items.to_vec()
+    f.seq = seq + 1
+    f.last_seen = now
+    e.streams.insert(id.clone(), f)
+    "$id-${seq + 1}"
+}
+
+/// Closes the stream, confirming the last batch.
+pub fn State.close(mut e: State, token: str) -> bool {
+    let (id, _) = parse_token(token)
+    e.streams.remove(id).is_some()
+}

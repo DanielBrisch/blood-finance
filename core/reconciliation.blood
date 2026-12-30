@@ -1,0 +1,62 @@
+/// Reconciliation: the database, the PSP ledger and the PI account at the SPI must tell the same story.
+namespace core.reconciliation
+
+/// The balance that the sum of settled transactions predicts for an account.
+@derive(Copy, Eq, Show)
+pub struct Expected { pub account: u64, pub balance: i64 }
+
+/// Posted balance and the total still reserved, incoming or outgoing.
+@derive(Copy, Eq, Show)
+pub struct Position { pub balance: i64, pub reserved: u64 }
+
+pub shareable service Books {
+    fn unsettled() -> u64 fails { core.ports.Unavailable }
+    /// Ids of transactions without an outcome for more than `seconds`, oldest first.
+    fn overdue(seconds: u64) -> Vec<str> fails { core.ports.Unavailable }
+    fn expectations() -> Vec<Expected> fails { core.ports.Unavailable }
+    /// One position per account, in the same order.
+    fn positions(accounts: [u64]) -> Vec<Option<Position>> fails { core.ports.Unavailable }
+    fn pi_account() -> Position fails { core.ports.Unavailable }
+}
+
+/// A reserved amount only counts as an error when no unsettled transaction explains it.
+@derive(Copy, Eq, Show)
+pub struct Mismatch { pub account: u64, pub expected: i64, pub balance: i64, pub reserved: u64 }
+
+@derive(Eq, Show)
+pub struct Report {
+    pub accounts: u64
+    /// Transactions without an outcome. While there are any, differences may just be delay.
+    pub unsettled: u64
+    /// Accounts where database and ledger disagree, or with a reservation and no unsettled transaction.
+    pub mismatches: Vec<Mismatch>
+    /// The PI account according to the PSP and according to the SPI.
+    pub pi_at_psp: i64
+    pub pi_at_spi: i64
+    /// Sum of all customer accounts.
+    pub customers: i64
+}
+
+/// Not a single cent was created, lost or left stuck.
+pub fn Report.balanced(r: Report) -> bool {
+    r.unsettled == 0 && r.mismatches.is_empty() && r.pi_at_psp == r.pi_at_spi && r.customers == r.pi_at_psp
+}
+
+pub fn reconcile() -> Report needs { Books } fails { core.ports.Unavailable } {
+    let unsettled = Books.unsettled()?
+    let expectations = Books.expectations()?
+    let positions = if expectations.is_empty() { [] } else { Books.positions(expectations.map({ e => e.account }))? }
+    let mismatches: Vec<Mismatch> = []
+    let customers: i64 = 0
+    let i: u64 = 0
+    for e in expectations {
+        let p = positions[i] ?? Position { balance: 0, reserved: 0 }
+        customers = customers + p.balance
+        if p.balance != e.balance || (unsettled == 0 && p.reserved > 0) { mismatches.push(Mismatch { account: e.account, expected: e.balance, balance: p.balance, reserved: p.reserved }) }
+        i = i + 1
+    }
+    // In the PSP ledger the PI account is the customers' counterpart, with the sign flipped.
+    let mirror = Books.positions([core.ports.PI_ACCOUNT])?
+    let pi = mirror[0] ?? Position { balance: 0, reserved: 0 }
+    Report { accounts: expectations.len(), unsettled, mismatches, pi_at_psp: 0 - pi.balance, pi_at_spi: Books.pi_account()?.balance, customers }
+}

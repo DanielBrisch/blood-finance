@@ -1,92 +1,92 @@
-/// Portas: o que o núcleo precisa do mundo. Cada adapter é uma `layer`.
+/// Ports: what the core needs from the world. Each adapter is a `layer`.
 namespace core.ports
 
-/// O recurso não respondeu. A operação pode ter sido aplicada; todas podem ser repetidas.
+/// The resource did not answer. The operation may have been applied; all of them can be repeated.
 @derive(Eq, Show)
-pub struct Indisponivel { pub recurso: str, pub detalhe: str = "" }
+pub struct Unavailable { pub resource: str, pub detail: str = "" }
 
-/// Conta PI do PSP, contrapartida de tudo que entra ou sai.
-pub const CONTA_PI: u64 = 0
+/// The PSP's PI account, the counterpart of everything that comes in or goes out.
+pub const PI_ACCOUNT: u64 = 0
 
 @derive(Eq, Show)
-pub struct Lancamento { pub id: str, pub debito: u64, pub credito: u64, pub valor: u64 }
+pub struct Posting { pub id: str, pub debit: u64, pub credit: u64, pub amount: u64 }
 
 @derive(Copy, Eq, Show)
-pub enum Reserva { Feita, SemSaldo, Recusada }
+pub enum Reservation { Done, InsufficientFunds, Refused }
 
 @derive(Eq, Show)
-pub struct Desfecho { pub id: str, pub efetivar: bool }
+pub struct Outcome { pub id: str, pub post: bool }
 
 @derive(Copy, Eq, Show)
-pub enum Efeito {
-    /// O desfecho vale, agora ou por uma chamada anterior.
-    Aplicado
-    /// Nunca houve reserva com esse id.
-    SemReserva
-    /// A reserva já teve o desfecho contrário.
-    Contradito
+pub enum Effect {
+    /// The outcome stands, from this call or an earlier one.
+    Applied
+    /// There was never a reservation with this id.
+    NoReservation
+    /// The reservation already had the opposite outcome.
+    Contradicted
 }
 
 @derive(Copy, Eq, Show)
-pub struct Saldo { pub disponivel: u64, pub a_debitar: u64, pub a_creditar: u64 }
+pub struct Balance { pub available: u64, pub pending_debit: u64, pub pending_credit: u64 }
 
-/// Dono do dinheiro. As operações são idempotentes pelo id da transação.
+/// Owner of the money. Operations are idempotent by transaction id.
 pub shareable service Ledger {
-    fn reservar(xs: [Lancamento]) -> Vec<Reserva> fails { Indisponivel }
-    fn concluir(xs: [Desfecho]) -> Vec<Efeito> fails { Indisponivel }
-    /// Move o valor de uma vez, sem reserva.
-    fn transferir(xs: [Lancamento]) -> Vec<Reserva> fails { Indisponivel }
-    fn saldo(conta: u64) -> Option<Saldo> fails { Indisponivel }
+    fn reserve(xs: [Posting]) -> Vec<Reservation> fails { Unavailable }
+    fn complete(xs: [Outcome]) -> Vec<Effect> fails { Unavailable }
+    /// Moves the amount at once, without a reservation.
+    fn transfer(xs: [Posting]) -> Vec<Reservation> fails { Unavailable }
+    fn balance(account: u64) -> Option<Balance> fails { Unavailable }
 }
 
 @derive(Eq, Show)
-pub enum Criacao {
-    Nova
-    /// A mesma chave de idempotência já criou esta transação.
-    Repetida(core.domain.Transacao)
-    /// Devolução que passaria do valor original.
-    ExcedeOriginal
+pub enum Creation {
+    Fresh
+    /// The same idempotency key already created this transaction.
+    Repeated(core.domain.Transaction)
+    /// A refund that would exceed the original amount.
+    ExceedsOriginal
 }
 
 @derive(Eq, Show)
-pub struct Mudanca { pub id: str, pub estado: core.domain.Estado, pub motivo: str = "" }
+pub struct Change { pub id: str, pub state: core.domain.State, pub reason: str = "" }
 
-pub shareable service Transacoes {
-    /// Grava e agenda o processamento na mesma transação do banco. Em uma devolução, também soma
-    /// o valor ao `devolvido` do original, sem deixar passar do total.
-    fn criar(t: core.domain.Transacao, chave_idempotencia: str) -> Criacao fails { Indisponivel }
-    fn buscar(ids: [str]) -> Vec<core.domain.Transacao> fails { Indisponivel }
-    /// Grava o que chegou do SPI e devolve o que está gravado, que pode ser de uma entrega anterior.
-    fn registrar(xs: [core.domain.Transacao]) -> Vec<core.domain.Transacao> fails { Indisponivel }
-    /// Avança o estado e nunca volta. Uma devolução rejeitada libera o `devolvido` do original.
-    fn avancar(xs: [Mudanca]) fails { Indisponivel }
-    fn conta(id: u64) -> Option<core.domain.Conta> fails { Indisponivel }
-    /// Uma resposta por parte, na mesma ordem.
-    fn contas(partes: [core.domain.Parte]) -> Vec<Option<core.domain.Conta>> fails { Indisponivel }
+pub shareable service Transactions {
+    /// Stores and schedules processing in the same database transaction. For a refund, also adds the
+    /// amount to the original's `refunded`, never letting it exceed the total.
+    fn create(t: core.domain.Transaction, idempotency_key: str) -> Creation fails { Unavailable }
+    fn fetch(ids: [str]) -> Vec<core.domain.Transaction> fails { Unavailable }
+    /// Stores what arrived from the SPI and returns what is stored, which may be from an earlier delivery.
+    fn record(xs: [core.domain.Transaction]) -> Vec<core.domain.Transaction> fails { Unavailable }
+    /// Moves the state forward, never back. A rejected refund releases the original's `refunded`.
+    fn advance(xs: [Change]) fails { Unavailable }
+    fn account(id: u64) -> Option<core.domain.Account> fails { Unavailable }
+    /// One answer per party, in the same order.
+    fn accounts(parties: [core.domain.Party]) -> Vec<Option<core.domain.Account>> fails { Unavailable }
 }
 
-/// Diretório de chaves Pix (DICT).
+/// Directory of Pix keys (DICT).
 pub shareable service Dict {
-    fn resolver(chave: str) -> Option<core.domain.Parte> fails { Indisponivel }
+    fn resolve(key: str) -> Option<core.domain.Party> fails { Unavailable }
 }
 
-/// Atalho para repetições. Pode esquecer ou falhar: a garantia é de `Transacoes.criar`.
-pub shareable service Idempotencia {
-    fn lembrar(chave: str) -> Option<str>
-    fn guardar(chave: str, id: str)
+/// Shortcut for repeats. It may forget or fail: the guarantee comes from `Transactions.create`.
+pub shareable service Idempotency {
+    fn recall(key: str) -> Option<str>
+    fn remember(key: str, id: str)
 }
 
 @derive(Eq, Show)
-pub struct Resposta { pub id: str, pub id_original: str = "", pub motivo: str = "" }
+pub struct Reply { pub id: str, pub original_id: str = "", pub reason: str = "" }
 
 @derive(Eq, Show)
-pub enum Envio {
-    Transacao(core.domain.Transacao)
-    /// Aceite ou rejeição, conforme `motivo`, de algo que recebemos.
-    Resposta(Resposta)
+pub enum Submission {
+    Transaction(core.domain.Transaction)
+    /// Acceptance or rejection, depending on `reason`, of something we received.
+    Reply(Reply)
 }
 
 pub shareable service Spi {
-    /// Entrega ao SPI. Repetir a mesma operação é seguro e recebe a mesma resposta.
-    fn enviar(xs: [Envio]) fails { Indisponivel }
+    /// Delivers to the SPI. Repeating the same operation is safe and gets the same answer.
+    fn send(xs: [Submission]) fails { Unavailable }
 }

@@ -1,4 +1,4 @@
-/// Mensagens ISO 20022 do SPI: pacs.008, pacs.004 e pacs.002 (Catálogo de Serviços do SFN 5.13.2).
+/// The SPI's ISO 20022 messages: pacs.008, pacs.004 and pacs.002 (SFN Service Catalog 5.13.2).
 Package {
     name: "iso20022"
     caps: []

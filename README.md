@@ -1,129 +1,129 @@
-# blood-finance
+# Blood Finance
 
-Simulador de Pix de alto volume, de saída e de entrada, escrito em [Blood](https://blood-lang.org). Ele faz o papel de um PSP e traz junto um Banco Central (SPI) simulado, que segue os manuais do Bacen.
+A high-volume Pix simulator, incoming and outgoing, written in [Blood](https://blood-lang.org). Pix is Brazil's instant payment system. This project plays the part of a payment provider (PSP) and ships with a simulated Central Bank settlement system (SPI) that follows the Central Bank of Brazil (Bacen) manuals.
 
-**Tudo é fictício.** Nada se conecta a sistemas reais e não há dinheiro nem dados de pessoas. Não use em produção: a Blood é pré-alpha, e aqui não há mTLS, assinatura das mensagens nem autenticação na API.
+**Everything is fictional.** Nothing connects to real systems, and there is no real money or personal data. Do not use it in production: Blood is pre-alpha, and there is no mTLS, message signing or API authentication here.
 
-## Como funciona
+## How it works
 
-| Peça | Papel |
+| Piece | Role |
 |---|---|
-| TigerBeetle | Ledger: dono dos saldos e das reservas |
-| Postgres | Transações, contas, chaves e a outbox |
-| RabbitMQ | Filas `pix.out` e `spi.in` |
-| Redis | Atalho de idempotência e cache do DICT |
-| Temporal | Só fluxos longos: Pix sem resposta e conciliação |
+| TigerBeetle | Ledger: owns balances and reservations |
+| Postgres | Transactions, accounts, Pix keys and the outbox |
+| RabbitMQ | The `pix.out` and `spi.in` queues |
+| Redis | Idempotency shortcut and cache for the Pix key directory (DICT) |
+| Temporal | Long flows only: unanswered Pix and reconciliation |
 
-**Pix de saída:** a API grava o pedido e responde `202`. O worker reserva o valor, envia a `pacs.008` ao SPI e só debita quando o SPI confirma. Se o SPI rejeita, a reserva é cancelada.
+**Outgoing Pix:** the API stores the request and answers `202`. The worker reserves the amount, sends a `pacs.008` to the SPI and only debits once the SPI confirms. If the SPI rejects it, the reservation is voided.
 
-**Pix de entrada:** o worker guarda a mensagem na fila antes de confirmá-la ao SPI, valida a conta, faz um crédito provisório e responde com a `pacs.002`. O cliente só recebe quando o SPI confirma.
+**Incoming Pix:** the worker stores the message in the queue before confirming it to the SPI, validates the account, makes a provisional credit and answers with a `pacs.002`. The customer only gets the money once the SPI confirms.
 
-**Pix entre contas daqui:** liquida direto no ledger, sem passar pelo SPI.
+**Pix between accounts held here:** settles directly in the ledger, without the SPI.
 
-**Devolução (`pacs.004`):** segue o mesmo caminho do Pix, total ou parcial, em até 90 dias e sem passar do valor original.
+**Refund (`pacs.004`):** follows the same path as a Pix, full or partial, within 90 days and never above the original amount.
 
-O que protege o dinheiro:
+What protects the money:
 
-- Repetir qualquer mensagem é seguro: os ids das transferências derivam do id do Pix.
-- Quem impede saldo negativo é a TigerBeetle.
-- Falta de resposta nunca cancela uma reserva, porque o SPI pode já ter liquidado. O Temporal pergunta de novo até haver um desfecho.
-- Os valores são sempre centavos inteiros.
+- Repeating any message is safe: transfer ids derive from the Pix id.
+- TigerBeetle itself prevents negative balances.
+- A missing answer never voids a reservation, because the SPI may already have settled. Temporal keeps asking until there is an outcome.
+- Amounts are always whole cents.
 
-## Estrutura
+## Layout
 
-Arquitetura hexagonal: `core` não conhece nenhum banco, fila ou protocolo.
+Hexagonal architecture: `core` knows nothing about databases, queues or protocols.
 
 ```
-core/            domínio, portas (services) e casos de uso
-adapters/        Postgres, Redis, RabbitMQ, TigerBeetle, ICOM e HTTP (layers)
-pkg/iso20022/    pacs.008, pacs.002, pacs.004 e os ids do Pix
-pkg/icom/        envelope multipart da ICOM
-apps/api         API HTTP do PSP
-apps/worker      consome as filas e lê a ICOM
-apps/workflows   fluxos longos no Temporal
-apps/spi-sim     Banco Central simulado
-apps/loadgen     prepara contas, gera carga e confere o dinheiro
+core/            domain, ports (services) and use cases
+adapters/        Postgres, Redis, RabbitMQ, TigerBeetle, ICOM and HTTP (layers)
+pkg/iso20022/    pacs.008, pacs.002, pacs.004 and Pix ids
+pkg/icom/        multipart envelope of the ICOM, the SPI's message interface
+apps/api         the PSP's HTTP API
+apps/worker      consumes the queues and reads the ICOM
+apps/workflows   long flows on Temporal
+apps/spi-sim     simulated Central Bank
+apps/loadgen     sets up accounts, generates load and checks the money
 ```
 
-## Rodar
+## Running
 
-Precisa de Linux com glibc (ou WSL2) e:
+You need Linux with glibc (or WSL2) and:
 
-- Blood 0.0.25, `clang`, `lld` e `libssl-dev`
-- Postgres, Redis e RabbitMQ no ar
-- TigerBeetle 0.18.2, com `libtb_client.a` e `tb_client.h` em `/usr/local/lib` e `/usr/local/include`
-- Temporal CLI, opcional
+- Blood 0.0.25, `clang`, `lld` and `libssl-dev`
+- Postgres, Redis and RabbitMQ running
+- TigerBeetle 0.18.2, with `libtb_client.a` and `tb_client.h` in `/usr/local/lib` and `/usr/local/include`
+- Temporal CLI, optional
 
 ```sh
 sudo -u postgres psql -c "CREATE ROLE pix LOGIN PASSWORD 'pix_local'" -c "CREATE DATABASE pix OWNER pix"
 
-scripts/compilar.sh
-scripts/limpar.sh            # cria as tabelas; apaga os dados locais e regrava 1,1 GB do ledger
-scripts/subir.sh             # usa .env.mock
-scripts/subir-temporal.sh    # opcional
-bin/loadgen preparar 1000    # contas com saldo fictício
+scripts/build.sh
+scripts/reset.sh             # creates the tables; deletes local data and rewrites the 1.1 GB ledger
+scripts/start.sh             # uses .env.mock
+scripts/start-temporal.sh    # optional
+bin/loadgen setup 1000       # accounts with a fictional balance
 
-bin/loadgen carga misto 15 64 400   # 15 s, 64 clientes, 400 Pix/s
-bin/loadgen conferir                # banco, ledger e SPI têm de bater
-scripts/parar.sh
+bin/loadgen load mixed 15 64 400   # 15 s, 64 clients, 400 Pix/s
+bin/loadgen check                  # database, ledger and SPI must match
+scripts/stop.sh
 ```
 
-A TigerBeetle ocupa cerca de 1,7 GB de memória enquanto roda, mesmo na configuração reduzida de `scripts/tigerbeetle.sh`.
+TigerBeetle takes about 1.7 GB of memory while running, even with the reduced settings in `scripts/tigerbeetle.sh`.
 
 ## API
 
-Os `POST` exigem o cabeçalho `Idempotency-Key`. Valores em centavos.
+Every `POST` requires the `Idempotency-Key` header. Amounts are in cents.
 
-| Rota | Corpo |
+| Route | Body |
 |---|---|
-| `POST /v1/pix` | `{"conta":1,"valor":1500,"chave":"externo-9"}` |
-| `POST /v1/pix/{id}/devolucoes` | `{"valor":500}` |
+| `POST /v1/pix` | `{"account":1,"amount":1500,"key":"external-9"}` |
+| `POST /v1/pix/{id}/refunds` | `{"amount":500}` |
 | `GET /v1/pix/{id}` | |
-| `GET /v1/contas/{id}/saldo` | |
+| `GET /v1/accounts/{id}/balance` | |
 
-No lugar de `chave`, o pagamento aceita `"recebedor":{"ispb","agencia","conta","documento","nome"}`. O `preparar` cria as chaves `cliente-N`, daqui, e `externo-N`, de outro PSP.
+Instead of `key`, a payment accepts `"payee":{"ispb","branch","account","document","name"}`, where `ispb` is the 8-digit bank identifier. `setup` creates the keys `customer-N`, held here, and `external-N`, at another PSP.
 
-## SPI simulado
+## Simulated SPI
 
-Atende a ICOM em HTTP: envio de até 10 mensagens com 10 operações cada, leitura com `PI-Pull-Next` e `429` com `Retry-After`. Mantém Contas PI próprias em um ledger separado. Rejeições, duplicações, avisos perdidos e atrasos são configuráveis; veja [`.env.example`](.env.example).
+It serves the ICOM over HTTP: submissions of up to 10 messages with 10 operations each, reads with `PI-Pull-Next`, and `429` with `Retry-After`. It keeps its own PI accounts (the PSPs' settlement accounts) in a separate ledger. Rejections, duplicates, lost notices and delays are configurable; see [`.env.example`](.env.example).
 
-As mensagens seguem os esquemas do Catálogo de Serviços do SFN 5.13.2, exceto pela assinatura, que vai vazia.
+Messages follow the schemas of the SFN Service Catalog 5.13.2, except for the signature, which is left empty.
 
-## Testes
+## Tests
 
 ```sh
 blood test core
 blood test pkg/iso20022
 blood test pkg/icom
 blood test apps/spi-sim
-blood test adapters          # exige os serviços no ar e deixa dados; rode scripts/limpar.sh depois
-scripts/testar-falhas.sh     # SPI falhando e worker derrubado; o dinheiro tem de fechar
+blood test adapters          # needs the services running and leaves data behind; run scripts/reset.sh afterwards
+scripts/test-failures.sh     # failing SPI and killed worker; the money must balance
 ```
 
-Em três rodadas seguidas do teste de falhas, com dados limpos e o worker derrubado três vezes em cada uma, cerca de 14 mil Pix por rodada chegaram a um desfecho e o dinheiro fechou.
+In three consecutive runs of the failure test, with clean data and the worker killed three times in each, about 14,000 Pix per run reached an outcome and the money balanced.
 
-## Volume medido
+## Measured throughput
 
-Tudo em um só computador (Ryzen 5 5600, 16 GB, WSL2 com 4 GB e 4 processadores, SSD SATA Kingston A400), com outros programas abertos, em rodadas de 4 a 15 s:
+Everything on a single computer (Ryzen 5 5600, 16 GB, WSL2 with 4 GB and 4 processors, Kingston A400 SATA SSD), with other programs open, in runs of 4 to 15 s:
 
-| Carga | Pix/s | p50 | p95 | p99 |
+| Load | Pix/s | p50 | p95 | p99 |
 |---|---|---|---|---|
-| Mista, ritmo de 400/s, `stress` | 396 | 0,13 a 0,25 s | 0,8 a 2,0 s | 1,0 a 2,4 s |
-| Mista, ritmo de 400/s, `bacen` | 366 | 0,14 a 0,27 s | 1,0 a 2,1 s | 1,4 a 2,5 s |
-| Mista, máxima, `stress` | 1.265 | com fila | | |
-| Só entrada, máxima | 1.758 | com fila | | |
-| Só interna, máxima | 1.142 | 0,16 s | 0,40 s | 0,48 s |
-| Só saída, máxima | 596 | com fila | | |
+| Mixed, paced at 400/s, `stress` | 396 | 0.13 to 0.25 s | 0.8 to 2.0 s | 1.0 to 2.4 s |
+| Mixed, paced at 400/s, `bacen` | 366 | 0.14 to 0.27 s | 1.0 to 2.1 s | 1.4 to 2.5 s |
+| Mixed, maximum, `stress` | 1,265 | queued | | |
+| Incoming only, maximum | 1,758 | queued | | |
+| Internal only, maximum | 1,142 | 0.16 s | 0.40 s | 0.48 s |
+| Outgoing only, maximum | 596 | queued | | |
 
-As faixas são dos três tipos de Pix. A latência vai do recebimento até o estado final.
+Ranges cover the three kinds of Pix. Latency runs from receipt to the final state.
 
-O limite é o disco, não a CPU. Postgres, TigerBeetle e RabbitMQ esperam cada gravação chegar ao mesmo SSD. Os números oscilaram muito entre rodadas, e outro programa pesado no mesmo disco derruba o ritmo ou trava o Temporal. Em outra máquina, meça de novo.
+The bottleneck is the disk, not the CPU. Postgres, TigerBeetle and RabbitMQ all wait for each write to reach the same SSD. The numbers varied a lot between runs, and another heavy program on the same disk slows everything down or stalls Temporal. Measure again on your own machine.
 
-## Dependências que merecem atenção
+## Dependencies worth knowing about
 
-- **TigerBeetle:** a Blood não tem client. Usamos o nosso, em um [branch do fork](https://github.com/DanielBrisch/blood/tree/feat/tigerbeetle/pkg/tigerbeetle).
-- **Temporal:** o [SDK para Blood](https://github.com/jmeyers35/temporal-blood) é experimental e não declara licença.
+- **TigerBeetle:** Blood has no client for it. We use our own, on a [branch of the fork](https://github.com/DanielBrisch/blood/tree/feat/tigerbeetle/pkg/tigerbeetle).
+- **Temporal:** the [Blood SDK](https://github.com/jmeyers35/temporal-blood) is experimental and declares no license.
 
-## Licença
+## License
 
 [MIT](LICENSE)

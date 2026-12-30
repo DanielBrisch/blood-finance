@@ -1,4 +1,4 @@
-/// Banco Central simulado: ICOM, regras do SPI e Contas PI.
+/// Simulated Central Bank: ICOM, SPI rules and PI accounts.
 Package {
     name: "spi_sim"
     entry: "spi_sim.main"

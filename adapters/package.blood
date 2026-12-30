@@ -1,4 +1,4 @@
-/// Adapters: ligam as portas do núcleo aos serviços reais.
+/// Adapters: connect the core ports to the real services.
 Package {
     name: "adapters"
     ffi: Ffi {}

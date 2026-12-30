@@ -1,17 +1,17 @@
 namespace workflows
 
 pub fn main() -> u8 fails { pg.Error, tigerbeetle.Error } {
-    provide { std.sys.Host, tigerbeetle.Native, grpcmtls.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.cliente_local()) } {
-        let c = adapters.Config.do_ambiente()
-        let porta = adapters.numero("TEMPORAL_PORTA", 7233).to_u16()
-        let banco = adapters.postgres.Pool.abrir(c.postgres_url, 4)?
-        defer banco.fechar()
+    provide { std.sys.Host, tigerbeetle.Native, grpcmtls.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.local_client()) } {
+        let c = adapters.Config.from_env()
+        let port = adapters.number("TEMPORAL_PORT", 7233).to_u16()
+        let database = adapters.postgres.Pool.open(c.postgres_url, 4)?
+        defer database.close()
         let tb = tigerbeetle.Client.open(0, c.tigerbeetle)?
         defer tb.close()
-        provide { adapters.postgres.Transacoes(banco, c.ispb), adapters.ledger.TigerBeetle(tb), adapters.spi.Icom(c.spi_url, c.ispb), adapters.livros.Reais(banco, tb, c.spi_url, c.ispb) } {
+        provide { adapters.postgres.Transactions(database, c.ispb), adapters.ledger.TigerBeetle(tb), adapters.spi.Icom(c.spi_url, c.ispb), adapters.books.Live(database, tb, c.spi_url, c.ispb) } {
             try {
-                agendar(porta, adapters.numero("PIX_PRAZO_S", 40), adapters.numero("CONCILIAR_S", 60))?
-                temporal.register(Fluxos {}).worker(temporal.WorkerOptions.local(porta, FILA), atividades, temporal.unknown_local_activity)?
+                schedule_all(port, adapters.number("PIX_DEADLINE_S", 40), adapters.number("RECONCILE_S", 60))?
+                temporal.register(Flows {}).worker(temporal.WorkerOptions.local(port, QUEUE), activities, temporal.unknown_local_activity)?
             } catch {
                 temporal.Failure { message } | grpc.Status { message, .. } => std.sys.Stdio.eprintln(message)
             }
@@ -20,21 +20,21 @@ pub fn main() -> u8 fails { pg.Error, tigerbeetle.Error } {
     }
 }
 
-/// Uma execução por vez: o Temporal pula a próxima enquanto a anterior não termina.
-priv const RESOLVER_S: u64 = 5
+/// One run at a time: Temporal skips the next one while the previous has not finished.
+priv const RESOLVE_S: u64 = 5
 
-/// Cria as agendas uma única vez. Para mudar os intervalos, apague a agenda no Temporal.
-priv fn agendar(porta: u16, prazo_s: u64, conciliar_s: u64) needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
-    let c = temporal.Client.connect_local(porta, "default", "agendas")?
+/// Creates the schedules only once. To change the intervals, delete the schedule in Temporal.
+priv fn schedule_all(port: u16, deadline_s: u64, reconcile_s: u64) needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "schedules")?
     defer { c.close() }
-    agenda(mut c, "resolver", temporal.ScheduleAction.start_workflow("Resolver", prazo_s, FILA, "resolver"), RESOLVER_S)?
-    agenda(mut c, "conciliacao", temporal.ScheduleAction.start_workflow("Conciliacao", "periodica", FILA, "conciliacao"), conciliar_s)?
+    schedule(mut c, "resolve", temporal.ScheduleAction.start_workflow("Resolve", deadline_s, QUEUE, "resolve"), RESOLVE_S)?
+    schedule(mut c, "reconciliation", temporal.ScheduleAction.start_workflow("Reconciliation", "periodic", QUEUE, "reconciliation"), reconcile_s)?
 }
 
-priv fn agenda(mut c: temporal.Client, id: str, move action: temporal.ScheduleAction, cada_s: u64) needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
-    let criada = try c.create_schedule(id, temporal.CreateScheduleOptions {
+priv fn schedule(mut c: temporal.Client, id: str, move action: temporal.ScheduleAction, every_s: u64) needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
+    let created = try c.create_schedule(id, temporal.CreateScheduleOptions {
         action
-        spec: temporal.ScheduleSpec { intervals: [temporal.ScheduleIntervalSpec { every_seconds: cada_s }] }
+        spec: temporal.ScheduleSpec { intervals: [temporal.ScheduleIntervalSpec { every_seconds: every_s }] }
     })
-    if criada is .Err(e) && !(e.code is .AlreadyExists) { fail e.clone() }
+    if created is .Err(e) && !(e.code is .AlreadyExists) { fail e.clone() }
 }

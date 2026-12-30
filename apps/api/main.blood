@@ -2,16 +2,16 @@ namespace api
 
 pub fn main() fails { pg.Error, redis.Error, tigerbeetle.Error, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks } {
-        let c = adapters.Config.do_ambiente()
-        let banco = adapters.postgres.Pool.abrir(c.postgres_url, c.postgres_conexoes)?
-        defer banco.fechar()
-        let cache = adapters.cache.Pool.abrir(c.redis_url, c.postgres_conexoes)?
-        defer cache.fechar()
+        let c = adapters.Config.from_env()
+        let database = adapters.postgres.Pool.open(c.postgres_url, c.postgres_connections)?
+        defer database.close()
+        let cache = adapters.cache.Pool.open(c.redis_url, c.postgres_connections)?
+        defer cache.close()
         let tb = tigerbeetle.Client.open(0, c.tigerbeetle)?
         defer tb.close()
-        let trabalhadores = std.num.min(adapters.numero("API_TAREFAS", 128), http.WorkerPool.max_workers())
-        provide { adapters.postgres.Transacoes(banco, c.ispb), adapters.ledger.TigerBeetle(tb), adapters.cache.Idempotencia(cache), adapters.cache.Dict(cache, banco) } {
-            provide { adapters.api.Rotas, adapters.api.Tratador(c.ispb) } { adapters.api.servir(c.api_porta, trabalhadores)? }
+        let workers = std.num.min(adapters.number("API_TASKS", 128), http.WorkerPool.max_workers())
+        provide { adapters.postgres.Transactions(database, c.ispb), adapters.ledger.TigerBeetle(tb), adapters.cache.Idempotency(cache), adapters.cache.Dict(cache, database) } {
+            provide { adapters.api.Routes, adapters.api.Handler(c.ispb) } { adapters.api.serve(c.api_port, workers)? }
         }
     }
 }

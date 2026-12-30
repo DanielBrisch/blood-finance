@@ -1,4 +1,4 @@
-/// Domínio, portas e casos de uso. Não conhece banco, fila, HTTP nem XML.
+/// Domain, ports and use cases. Knows nothing about databases, queues, HTTP or XML.
 Package {
     name: "core"
     caps: [.Clock, .Random]

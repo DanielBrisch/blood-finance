@@ -1,71 +1,71 @@
-/// Envelope `multipart/mixed` da ICOM: até 10 mensagens, cada uma com o seu `PI-ResourceId`.
+/// The ICOM's `multipart/mixed` envelope: up to 10 messages, each with its own `PI-ResourceId`.
 namespace icom
 
-pub const MAX_MENSAGENS: u64 = 10
+pub const MAX_MESSAGES: u64 = 10
 pub const XML: str = "application/xml; charset=utf-8"
-pub const MULTIPART: str = "multipart/mixed; boundary=\"$LIMITE\""
-priv const LIMITE: str = "icom-limite-7c1f0e"
+pub const MULTIPART: str = "multipart/mixed; boundary=\"$BOUNDARY\""
+priv const BOUNDARY: str = "icom-boundary-7c1f0e"
 
 @derive(Eq, Show)
-pub struct Item { pub resource_id: str = "", pub corpo: Vec<u8> }
+pub struct Item { pub resource_id: str = "", pub body: Vec<u8> }
 
 @derive(Eq, Show)
-pub struct Malformado { pub motivo: str }
+pub struct Malformed { pub reason: str }
 
-pub fn juntar(xs: [Item]) -> Vec<u8> {
+pub fn join(xs: [Item]) -> Vec<u8> {
     let o = std.bytes.Bytes.new()
     for x in xs {
-        o.push_str("--$LIMITE\r\nContent-Type: $XML\r\n")
+        o.push_str("--$BOUNDARY\r\nContent-Type: $XML\r\n")
         if !x.resource_id.is_empty() { o.push_str("PI-ResourceId: ${x.resource_id}\r\n") }
         o.push_str("\r\n")
-        o.push_bytes(x.corpo)
+        o.push_bytes(x.body)
         o.push_str("\r\n")
     }
-    o.push_str("--$LIMITE--\r\n")
+    o.push_str("--$BOUNDARY--\r\n")
     std.bytes.Bytes.into_vec(move o)
 }
 
-/// Lê um corpo `application/xml` ou `multipart/mixed`.
-pub fn separar(tipo: str, resource_id: str, corpo: [u8]) -> Vec<Item> fails { Malformado } {
-    if !tipo.starts_with("multipart/mixed") {
-        if !tipo.starts_with("application/xml") { fail Malformado { motivo: "Content-Type" } }
-        return [Item { resource_id: resource_id.clone(), corpo: corpo.to_vec() }]
+/// Reads an `application/xml` or `multipart/mixed` body.
+pub fn split(kind: str, resource_id: str, body: [u8]) -> Vec<Item> fails { Malformed } {
+    if !kind.starts_with("multipart/mixed") {
+        if !kind.starts_with("application/xml") { fail Malformed { reason: "Content-Type" } }
+        return [Item { resource_id: resource_id.clone(), body: body.to_vec() }]
     }
-    let inicio = tipo.find("boundary=") ?? fail Malformado { motivo: "boundary" }
-    let depois = tipo[inicio + 9..tipo.len()].clone()
-    let limite = "--${depois.split(";")[0].trim().replace("\"", "")}"
-    if limite.len() < 3 { fail Malformado { motivo: "boundary" } }
+    let start = kind.find("boundary=") ?? fail Malformed { reason: "boundary" }
+    let rest = kind[start + 9..kind.len()].clone()
+    let limit = "--${rest.split(";")[0].trim().replace("\"", "")}"
+    if limit.len() < 3 { fail Malformed { reason: "boundary" } }
     let out: Vec<Item> = []
-    let i = achar(corpo, limite, 0) ?? fail Malformado { motivo: "boundary ausente" }
+    let i = find(body, limit, 0) ?? fail Malformed { reason: "missing boundary" }
     while true {
-        i = i + limite.len()
-        if comeca(corpo, i, "--") { break }
-        if !comeca(corpo, i, "\r\n") { fail Malformado { motivo: "parte" } }
-        let vazio = achar(corpo, "\r\n\r\n", i) ?? fail Malformado { motivo: "cabeçalho da parte" }
-        let fim = achar(corpo, "\r\n$limite", vazio + 4) ?? fail Malformado { motivo: "parte incompleta" }
-        let cabecalhos = std.bytes.to_str(corpo[i..vazio]) ?? fail Malformado { motivo: "cabeçalho da parte" }
-        out.push(Item { resource_id: cabecalho(cabecalhos, "pi-resourceid"), corpo: corpo[vazio + 4..fim].to_vec() })
-        if out.len() > MAX_MENSAGENS { fail Malformado { motivo: "mais de 10 mensagens" } }
-        i = fim + 2
+        i = i + limit.len()
+        if starts_at(body, i, "--") { break }
+        if !starts_at(body, i, "\r\n") { fail Malformed { reason: "part" } }
+        let blank = find(body, "\r\n\r\n", i) ?? fail Malformed { reason: "part header" }
+        let end = find(body, "\r\n$limit", blank + 4) ?? fail Malformed { reason: "incomplete part" }
+        let headers = std.bytes.to_str(body[i..blank]) ?? fail Malformed { reason: "part header" }
+        out.push(Item { resource_id: header(headers, "pi-resourceid"), body: body[blank + 4..end].to_vec() })
+        if out.len() > MAX_MESSAGES { fail Malformed { reason: "more than 10 messages" } }
+        i = end + 2
     }
-    if out.is_empty() { fail Malformado { motivo: "nenhuma mensagem" } }
+    if out.is_empty() { fail Malformed { reason: "no messages" } }
     out
 }
 
-priv fn cabecalho(linhas: str, nome: str) -> str {
-    for l in linhas.lines() {
+priv fn header(rows: str, name: str) -> str {
+    for l in rows.lines() {
         let i = l.find(":") ?? continue
-        if std.text.eq_ignore_ascii_case(l[0..i], nome) { return l[i + 1..l.len()].trim() }
+        if std.text.eq_ignore_ascii_case(l[0..i], name) { return l[i + 1..l.len()].trim() }
     }
     ""
 }
 
-priv fn comeca(xs: [u8], i: u64, prefixo: [u8]) -> bool { i + prefixo.len <= xs.len && xs[i..i + prefixo.len] == prefixo }
+priv fn starts_at(xs: [u8], i: u64, prefix: [u8]) -> bool { i + prefix.len <= xs.len && xs[i..i + prefix.len] == prefix }
 
-priv fn achar(xs: [u8], agulha: [u8], de: u64) -> Option<u64> {
-    let i = de
-    while i + agulha.len <= xs.len {
-        if xs[i] == agulha[0] && comeca(xs, i, agulha) { return .Some(i) }
+priv fn find(xs: [u8], needle: [u8], sender: u64) -> Option<u64> {
+    let i = sender
+    while i + needle.len <= xs.len {
+        if xs[i] == needle[0] && starts_at(xs, i, needle) { return .Some(i) }
         i = i + 1
     }
     .None

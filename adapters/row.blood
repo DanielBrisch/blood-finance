@@ -1,0 +1,91 @@
+/// Transactions as stored in the database: enums become numbers, in the order of the migration.
+namespace adapters.postgres
+
+@derive(std.Json)
+struct Person { ispb: str, branch: str, account: str, document: str, name: str }
+
+@derive(std.Json)
+struct Row {
+    id: str
+    original_id: str
+    kind: u64
+    direction: u64
+    account: u64
+    counter_account: u64
+    amount: u64
+    refunded: u64
+    payer: Person
+    payee: Person
+    key: str
+    state: u64
+    reason: str
+    created_at: i64
+}
+
+@derive(std.Json)
+struct Request { data: Row, key: str }
+
+@derive(std.Json)
+struct Advance { id: str, state: u64, reason: str }
+
+@derive(std.Json)
+struct BranchAccount { branch: str, account: str }
+
+@derive(std.Json)
+struct Customer { id: u64, branch: str, account: str, document: str, name: str, active: bool }
+
+fn person(p: core.domain.Party) -> Person {
+    Person { ispb: p.ispb.clone(), branch: p.branch.clone(), account: p.account.clone(), document: p.document.clone(), name: p.name.clone() }
+}
+
+fn party(p: Person) -> core.domain.Party {
+    core.domain.Party { ispb: p.ispb.clone(), branch: p.branch.clone(), account: p.account.clone(), document: p.document.clone(), name: p.name.clone() }
+}
+
+fn state_number(e: core.domain.State) -> u64 {
+    match e { .Created => 0, .Pending => 1, .Settled => 2, .Rejected => 3 }
+}
+
+fn row(t: core.domain.Transaction) -> Row {
+    Row {
+        id: t.id.clone()
+        original_id: t.original_id.clone()
+        kind: match t.kind { .Pix => 0, .Refund => 1 }
+        direction: match t.direction { .Outgoing => 0, .Incoming => 1, .Internal => 2 }
+        account: t.account
+        counter_account: t.counter_account
+        amount: t.amount
+        refunded: t.refunded
+        payer: person(t.payer)
+        payee: person(t.payee)
+        key: t.key.clone()
+        state: state_number(t.state)
+        reason: t.reason.clone()
+        created_at: t.created_at.ns
+    }
+}
+
+fn transaction(l: Row) -> core.domain.Transaction {
+    core.domain.Transaction {
+        id: l.id.clone()
+        original_id: l.original_id.clone()
+        kind: if l.kind == 0 { .Pix } else { .Refund }
+        direction: match l.direction { 0 => .Outgoing, 1 => .Incoming, _ => .Internal }
+        account: l.account
+        counter_account: l.counter_account
+        amount: l.amount
+        refunded: l.refunded
+        payer: party(l.payer)
+        payee: party(l.payee)
+        key: l.key.clone()
+        state: match l.state { 0 => .Created, 1 => .Pending, 2 => .Settled, _ => .Rejected }
+        reason: l.reason.clone()
+        created_at: std.time.Timestamp { ns: l.created_at }
+    }
+}
+
+/// Reads a person in JSON, as in the `payer` and `payee` columns.
+pub fn read_party(json: str) -> Option<core.domain.Party> {
+    let p: Option<Person> = try std.json.decode<Person>(json)
+    p.map({ move x => party(x) })
+}

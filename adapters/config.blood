@@ -1,36 +1,36 @@
 namespace adapters
 
-/// Configuração lida do ambiente. Os valores padrão são os de `.env.mock`.
+/// Settings read from the environment. Defaults match `.env.mock`.
 @derive(Eq)
 pub struct Config {
     pub ispb: str
     pub postgres_url: str
-    pub postgres_conexoes: u64
+    pub postgres_connections: u64
     pub redis_url: str
     pub rabbitmq_url: str
     pub tigerbeetle: str
     pub spi_url: str
-    pub api_porta: u64
-    pub spi_porta: u64
+    pub api_port: u64
+    pub spi_port: u64
 }
 
-pub fn Config.do_ambiente() -> Config needs { std.sys.Env } {
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
     Config {
-        ispb: texto("PSP_ISPB", "11111111")
-        postgres_url: texto("POSTGRES_URL", "postgres://pix:pix_local@127.0.0.1:5432/pix?sslmode=disable")
-        postgres_conexoes: numero("POSTGRES_CONEXOES", 8)
-        redis_url: texto("REDIS_URL", "redis://127.0.0.1:6379/0")
-        rabbitmq_url: texto("RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:5672")
-        tigerbeetle: texto("TIGERBEETLE_ADDRESS", "127.0.0.1:3001")
-        spi_url: texto("SPI_URL", "http://127.0.0.1:8090")
-        api_porta: numero("API_PORTA", 8080)
-        spi_porta: numero("SPI_PORTA", 8090)
+        ispb: text("PSP_ISPB", "11111111")
+        postgres_url: text("POSTGRES_URL", "postgres://pix:pix_local@127.0.0.1:5432/pix?sslmode=disable")
+        postgres_connections: number("POSTGRES_CONNECTIONS", 8)
+        redis_url: text("REDIS_URL", "redis://127.0.0.1:6379/0")
+        rabbitmq_url: text("RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:5672")
+        tigerbeetle: text("TIGERBEETLE_ADDRESS", "127.0.0.1:3001")
+        spi_url: text("SPI_URL", "http://127.0.0.1:8090")
+        api_port: number("API_PORT", 8080)
+        spi_port: number("SPI_PORT", 8090)
     }
 }
 
-pub fn texto(nome: str, padrao: str) -> str needs { std.sys.Env } {
-    let v = std.sys.Env.var(nome) ?? ""
-    if v.is_empty() { padrao.clone() } else { v }
+pub fn text(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { fallback.clone() } else { v }
 }
 
-pub fn numero(nome: str, padrao: u64) -> u64 needs { std.sys.Env } { std.num.parse_u64(texto(nome, "")) ?? padrao }
+pub fn number(name: str, fallback: u64) -> u64 needs { std.sys.Env } { std.num.parse_u64(text(name, "")) ?? fallback }

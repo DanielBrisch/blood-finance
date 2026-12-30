@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Para o que scripts/subir.sh iniciou. Aceita nomes: scripts/parar.sh worker
+# Stops what scripts/start.sh started. Accepts names: scripts/stop.sh worker
 cd "$(dirname "$0")/.."
-for nome in "${@:-workflows temporal worker api spi-sim tigerbeetle}"; do
-    for n in $nome; do
+for names in "${@:-workflows temporal worker api spi-sim tigerbeetle}"; do
+    for n in $names; do
         [ -f ".data/$n.pid" ] || continue
         kill "$(cat ".data/$n.pid")" 2>/dev/null
         rm -f ".data/$n.pid"

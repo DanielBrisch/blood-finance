@@ -1,2 +1,2 @@
-/// Formato de transporte da ICOM, segundo o Manual das Interfaces de Comunicação do Pix.
+/// ICOM transport format, following Bacen's Pix communication interfaces manual.
 Package { name: "icom", caps: [] }

@@ -1,59 +1,59 @@
-/// Uso: loadgen preparar [contas] | carga <saida|entrada|interna|misto> [segundos] [tarefas] [Pix por segundo] | conferir [segundos] | esvaziar-filas
+/// Usage: loadgen setup [accounts] | load <outgoing|incoming|internal|mixed> [seconds] [tasks] [Pix per second] | check [seconds] | purge-queues
 namespace loadgen
 
-priv const MEDIR: str = "WITH t AS (SELECT direcao, estado, extract(epoch FROM recebida_em) AS a, extract(epoch FROM final_em) AS b FROM transacoes WHERE recebida_em >= to_timestamp($1::float8)), r AS (SELECT CASE direcao WHEN 0 THEN 'saida' WHEN 1 THEN 'entrada' ELSE 'interna' END AS tipo, count(*) FILTER (WHERE estado = 2) AS liquidadas, count(*) FILTER (WHERE estado = 3) AS rejeitadas, count(*) FILTER (WHERE estado < 2) AS abertas, round(count(*) FILTER (WHERE estado = 2) / nullif(max(b) - min(a), 0)::numeric) AS pix_por_segundo, round(1000 * percentile_cont(0.5) WITHIN GROUP (ORDER BY b - a)) AS p50_ms, round(1000 * percentile_cont(0.95) WITHIN GROUP (ORDER BY b - a)) AS p95_ms, round(1000 * percentile_cont(0.99) WITHIN GROUP (ORDER BY b - a)) AS p99_ms FROM t GROUP BY direcao), g AS (SELECT count(*) FILTER (WHERE estado = 2) AS liquidadas, round(count(*) FILTER (WHERE estado = 2) / nullif(max(b) - min(a), 0)::numeric) AS pix_por_segundo FROM t) SELECT coalesce((SELECT string_agg(row_to_json(r)::text, E'\\n' ORDER BY tipo) FROM r), '') || E'\\ntotal ' || (SELECT row_to_json(g)::text FROM g)"
+priv const MEASURE: str = "WITH t AS (SELECT direction, state, extract(epoch FROM received_at) AS a, extract(epoch FROM final_at) AS b FROM transactions WHERE received_at >= to_timestamp($1::float8)), r AS (SELECT CASE direction WHEN 0 THEN 'outgoing' WHEN 1 THEN 'incoming' ELSE 'internal' END AS kind, count(*) FILTER (WHERE state = 2) AS settled, count(*) FILTER (WHERE state = 3) AS rejected, count(*) FILTER (WHERE state < 2) AS unsettled, round(count(*) FILTER (WHERE state = 2) / nullif(max(b) - min(a), 0)::numeric) AS pix_per_second, round(1000 * percentile_cont(0.5) WITHIN GROUP (ORDER BY b - a)) AS p50_ms, round(1000 * percentile_cont(0.95) WITHIN GROUP (ORDER BY b - a)) AS p95_ms, round(1000 * percentile_cont(0.99) WITHIN GROUP (ORDER BY b - a)) AS p99_ms FROM t GROUP BY direction), g AS (SELECT count(*) FILTER (WHERE state = 2) AS settled, round(count(*) FILTER (WHERE state = 2) / nullif(max(b) - min(a), 0)::numeric) AS pix_per_second FROM t) SELECT coalesce((SELECT string_agg(row_to_json(r)::text, E'\\n' ORDER BY kind) FROM r), '') || E'\\ntotal ' || (SELECT row_to_json(g)::text FROM g)"
 
-pub fn main() fails { pg.Error, tigerbeetle.Error, core.ports.Indisponivel, std.sys.IoError } {
-    provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.cliente_local()) } {
+pub fn main() fails { pg.Error, tigerbeetle.Error, core.ports.Unavailable, std.sys.IoError } {
+    provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.local_client()) } {
         let args = std.os.args()
-        let c = adapters.Config.do_ambiente()
-        let outros = adapters.texto("SPI_OUTROS_PSPS", "22222222,33333333").split(",")
-        if argumento(args, 0) == "esvaziar-filas" {
-            adapters.fila.esvaziar(c.rabbitmq_url) ?? std.sys.Stdio.eprintln("RabbitMQ não respondeu")
+        let c = adapters.Config.from_env()
+        let others = adapters.text("SPI_OTHER_PSPS", "22222222,33333333").split(",")
+        if argument(args, 0) == "purge-queues" {
+            adapters.queue.purge(c.rabbitmq_url) ?? std.sys.Stdio.eprintln("RabbitMQ did not respond")
             return
         }
-        let banco = adapters.postgres.Pool.abrir(c.postgres_url, 1)?
-        defer banco.fechar()
+        let database = adapters.postgres.Pool.open(c.postgres_url, 1)?
+        defer database.close()
         let tb = tigerbeetle.Client.open(0, c.tigerbeetle)?
         defer tb.close()
-        match argumento(args, 0) {
-            "preparar" => {
-                preparar(banco, tb, c.ispb, outros, numero(args, 1, 1_000))?
-                std.sys.Stdio.write_out("contas prontas\n")?
+        match argument(args, 0) {
+            "setup" => {
+                setup(database, tb, c.ispb, others, number(args, 1, 1_000))?
+                std.sys.Stdio.write_out("accounts ready\n")?
             }
-            "carga" => {
-                let contas = std.num.parse_u64(banco.texto("SELECT count(*) FROM contas WHERE aporte > 0", [])?) ?? 0
-                let inicio = banco.texto("SELECT extract(epoch FROM clock_timestamp())", [])?
-                let p = Plano {
-                    tipo: match argumento(args, 1) { "saida" => .Saida, "entrada" => .Entrada, "interna" => .Interna, _ => .Misto }
-                    segundos: numero(args, 2, 20), tarefas: numero(args, 3, 64), taxa: numero(args, 4, 0), contas
-                    ispb: c.ispb.clone(), outro: outros[0].clone(), api_url: "http://127.0.0.1:${c.api_porta}", spi_url: c.spi_url.clone()
+            "load" => {
+                let accounts = std.num.parse_u64(database.text("SELECT count(*) FROM accounts WHERE funding > 0", [])?) ?? 0
+                let start = database.text("SELECT extract(epoch FROM clock_timestamp())", [])?
+                let p = Plan {
+                    kind: match argument(args, 1) { "outgoing" => .Outgoing, "incoming" => .Incoming, "internal" => .Internal, _ => .Mixed }
+                    seconds: number(args, 2, 20), tasks: number(args, 3, 64), rate: number(args, 4, 0), accounts
+                    ispb: c.ispb.clone(), other: others[0].clone(), api_url: "http://127.0.0.1:${c.api_port}", spi_url: c.spi_url.clone()
                 }
-                let r = gerar(p)
-                let sobram = esperar(banco, 30)?
-                std.sys.Stdio.write_out("enviadas ${r.aceitas}, recusadas ${r.recusadas}, ainda abertas $sobram\n${banco.texto(MEDIR, [pg.Param.text(inicio)])?}\n")?
+                let r = generate(p)
+                let left = wait_settled(database, 30)?
+                std.sys.Stdio.write_out("sent ${r.accepted}, refused ${r.refused}, still unsettled $left\n${database.text(MEASURE, [pg.Param.text(start)])?}\n")?
             }
             _ => {
-                let _ = esperar(banco, numero(args, 1, 10))?
-                provide { adapters.livros.Reais(banco, tb, c.spi_url, c.ispb) } {
-                    let r = core.conciliacao.conciliar()?
-                    std.sys.Stdio.write_out("${if r.fechado() { "FECHADO" } else { "DIVERGENTE" }} $r\n")?
+                let _ = wait_settled(database, number(args, 1, 10))?
+                provide { adapters.books.Live(database, tb, c.spi_url, c.ispb) } {
+                    let r = core.reconciliation.reconcile()?
+                    std.sys.Stdio.write_out("${if r.balanced() { "BALANCED" } else { "MISMATCH" }} $r\n")?
                 }
             }
         }
     }
 }
 
-priv fn argumento(args: [str], i: u64) -> str { if i < args.len { args[i].clone() } else { "" } }
+priv fn argument(args: [str], i: u64) -> str { if i < args.len { args[i].clone() } else { "" } }
 
-priv fn numero(args: [str], i: u64, padrao: u64) -> u64 { std.num.parse_u64(argumento(args, i)) ?? padrao }
+priv fn number(args: [str], i: u64, fallback: u64) -> u64 { std.num.parse_u64(argument(args, i)) ?? fallback }
 
-/// Espera as transações abertas terminarem. Devolve quantas sobraram.
-priv fn esperar(banco: adapters.postgres.Pool, segundos: u64) -> str needs { adapters.postgres.Io } fails { core.ports.Indisponivel } {
-    for _ in 0..segundos * 5 {
-        let n = banco.texto("SELECT count(*) FROM transacoes WHERE estado < 2", [])?
+/// Waits for unsettled transactions to finish. Returns how many are left.
+priv fn wait_settled(database: adapters.postgres.Pool, seconds: u64) -> str needs { adapters.postgres.Io } fails { core.ports.Unavailable } {
+    for _ in 0..seconds * 5 {
+        let n = database.text("SELECT count(*) FROM transactions WHERE state < 2", [])?
         if n == "0" { return n }
         std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
     }
-    banco.texto("SELECT count(*) FROM transacoes WHERE estado < 2", [])?
+    database.text("SELECT count(*) FROM transactions WHERE state < 2", [])?
 }

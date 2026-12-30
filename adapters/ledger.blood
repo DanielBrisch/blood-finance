@@ -1,107 +1,107 @@
-/// Porta `Ledger` sobre TigerBeetle.
+/// The `Ledger` port on TigerBeetle.
 namespace adapters.ledger
 
-/// Livro do PSP. O SPI simulado usa outro, para que os dois possam ser comparados.
-pub const LIVRO_PSP: u32 = 1
-pub const LIVRO_SPI: u32 = 2
+/// The PSP's ledger. The simulated SPI uses another one, so the two can be compared.
+pub const PSP_LEDGER: u32 = 1
+pub const SPI_LEDGER: u32 = 2
 
-/// A conta PI é um ativo: não tem limite. O cliente nunca pode ficar negativo.
-pub const CODIGO_CLIENTE: u16 = 1
-pub const CODIGO_PI: u16 = 2
+/// The PI account is an asset and has no limit. A customer can never go negative.
+pub const CUSTOMER_CODE: u16 = 1
+pub const PI_CODE: u16 = 2
 
-priv const MAX_LOTE: u64 = 1_000
+priv const MAX_BATCH: u64 = 1_000
 
-pub fn id_da_conta(conta: u64) -> tigerbeetle.U128 { tigerbeetle.U128 { lo: conta, hi: LIVRO_PSP.to_u64() } }
+pub fn account_id(account: u64) -> tigerbeetle.U128 { tigerbeetle.U128 { lo: account, hi: PSP_LEDGER.to_u64() } }
 
-/// Id da Conta PI de um PSP: os 8 caracteres do ISPB.
-pub fn id_conta_pi(ispb: str) -> tigerbeetle.U128 {
+/// Id of a PSP's PI account: the 8 characters of its ISPB.
+pub fn pi_account_id(ispb: str) -> tigerbeetle.U128 {
     let n: u64 = 0
     for b in std.bytes.of_str(ispb) { n = (n << 8) | b.to_u64() }
-    tigerbeetle.U128 { lo: n, hi: LIVRO_SPI.to_u64() }
+    tigerbeetle.U128 { lo: n, hi: SPI_LEDGER.to_u64() }
 }
 
-/// Id da transferência, derivado do id da operação: repetir a operação nunca move dinheiro de novo.
-pub fn id_da_transferencia(fase: str, id: str) -> tigerbeetle.U128 {
-    let d = std.hash.blake3("$fase:$id")
+/// Transfer id, derived from the operation id: repeating the operation never moves money again.
+pub fn transfer_id(phase: str, id: str) -> tigerbeetle.U128 {
+    let d = std.hash.blake3("$phase:$id")
     let lo: u64 = 0
     let hi: u64 = 0
     for i in 0..8 {
         lo = (lo << 8) | d[i].to_u64()
         hi = (hi << 8) | d[i + 8].to_u64()
     }
-    // Zero e o máximo são inválidos na TigerBeetle; limpar um bit e ligar outro evita os dois.
+    // Zero and the maximum are invalid in TigerBeetle; clearing one bit and setting another avoids both.
     tigerbeetle.U128 { lo: lo | 1, hi: hi & 0x7FFF_FFFF_FFFF_FFFF }
 }
 
-/// Envia em lotes que cabem no limite do servidor.
-pub fn enviar(c: tigerbeetle.Client, xs: [tigerbeetle.Transfer]) -> Vec<u32> needs { tigerbeetle.Native } fails { core.ports.Indisponivel } {
+/// Sends in batches that fit the server limit.
+pub fn send(c: tigerbeetle.Client, xs: [tigerbeetle.Transfer]) -> Vec<u32> needs { tigerbeetle.Native } fails { core.ports.Unavailable } {
     let out: Vec<u32> = []
     let i: u64 = 0
     while i < xs.len {
-        let fim = std.num.min(i + MAX_LOTE, xs.len)
-        let rs = try { c.create_transfers(xs[i..fim])? } catch { e => fail indisponivel(e) }
+        let end = std.num.min(i + MAX_BATCH, xs.len)
+        let rs = try { c.create_transfers(xs[i..end])? } catch { e => fail unavailable(e) }
         for r in rs { out.push(if r.is_applied() { tigerbeetle.CREATED } else { r.status }) }
-        i = fim
+        i = end
     }
     out
 }
 
-priv fn indisponivel(e: tigerbeetle.Error) -> core.ports.Indisponivel { core.ports.Indisponivel { recurso: "tigerbeetle", detalhe: "$e" } }
+priv fn unavailable(e: tigerbeetle.Error) -> core.ports.Unavailable { core.ports.Unavailable { resource: "tigerbeetle", detail: "$e" } }
 
-priv fn lancar(c: tigerbeetle.Client, xs: [core.ports.Lancamento], flags: u16) -> Vec<core.ports.Reserva>
-    needs { tigerbeetle.Native } fails { core.ports.Indisponivel } {
+priv fn submit(c: tigerbeetle.Client, xs: [core.ports.Posting], flags: u16) -> Vec<core.ports.Reservation>
+    needs { tigerbeetle.Native } fails { core.ports.Unavailable } {
     let ts = xs.to_vec().map({ x =>
         tigerbeetle.Transfer {
-            id: id_da_transferencia("reserva", x.id)
-            debit_account_id: id_da_conta(x.debito)
-            credit_account_id: id_da_conta(x.credito)
-            amount: tigerbeetle.U128 { lo: x.valor }
-            ledger: LIVRO_PSP
+            id: transfer_id("reservation", x.id)
+            debit_account_id: account_id(x.debit)
+            credit_account_id: account_id(x.credit)
+            amount: tigerbeetle.U128 { lo: x.amount }
+            ledger: PSP_LEDGER
             code: 1
             flags
         }
     })
-    enviar(c, ts)?.map({ s =>
+    send(c, ts)?.map({ s =>
         match s {
-            tigerbeetle.CREATED => core.ports.Reserva.Feita,
-            // Um id que falhou por saldo continua falhando ao ser repetido.
-            tigerbeetle.EXCEEDS_CREDITS | tigerbeetle.ID_ALREADY_FAILED => core.ports.Reserva.SemSaldo,
-            _ => core.ports.Reserva.Recusada,
+            tigerbeetle.CREATED => core.ports.Reservation.Done,
+            // An id that failed for lack of funds keeps failing when repeated.
+            tigerbeetle.EXCEEDS_CREDITS | tigerbeetle.ID_ALREADY_FAILED => core.ports.Reservation.InsufficientFunds,
+            _ => core.ports.Reservation.Refused,
         }
     })
 }
 
-/// Efetiva ou cancela reservas. A TigerBeetle só aceita um desfecho por reserva, então o id do
-/// desfecho não precisa ser fixo. E não pode ser: um id que falhou fica inválido para sempre, e um
-/// cancelamento que chegasse antes da reserva impediria o cancelamento de verdade.
-pub fn concluir(c: tigerbeetle.Client, fase: str, xs: [core.ports.Desfecho]) -> Vec<core.ports.Efeito>
-    needs { tigerbeetle.Native, std.sys.Random } fails { core.ports.Indisponivel } {
+/// Posts or voids reservations. TigerBeetle accepts a single outcome per reservation, so the outcome
+/// id does not need to be fixed. And it cannot be: an id that failed stays invalid forever, and a void
+/// arriving before the reservation would block the real one.
+pub fn complete(c: tigerbeetle.Client, phase: str, xs: [core.ports.Outcome]) -> Vec<core.ports.Effect>
+    needs { tigerbeetle.Native, std.sys.Random } fails { core.ports.Unavailable } {
     let ts: Vec<tigerbeetle.Transfer> = []
     for x in xs {
         ts.push(tigerbeetle.Transfer {
-            id: id_novo()?
-            pending_id: id_da_transferencia(fase, x.id)
-            amount: if x.efetivar { tigerbeetle.AMOUNT_MAX } else { tigerbeetle.U128 { lo: 0 } }
-            flags: if x.efetivar { tigerbeetle.POST_PENDING } else { tigerbeetle.VOID_PENDING }
+            id: new_id()?
+            pending_id: transfer_id(phase, x.id)
+            amount: if x.post { tigerbeetle.AMOUNT_MAX } else { tigerbeetle.U128 { lo: 0 } }
+            flags: if x.post { tigerbeetle.POST_PENDING } else { tigerbeetle.VOID_PENDING }
         })
     }
-    let out: Vec<core.ports.Efeito> = []
+    let out: Vec<core.ports.Effect> = []
     let i: u64 = 0
-    for s in enviar(c, ts)? {
+    for s in send(c, ts)? {
         out.push(match s {
-            tigerbeetle.CREATED => .Aplicado,
-            tigerbeetle.PENDING_NOT_FOUND => .SemReserva,
-            tigerbeetle.PENDING_ALREADY_POSTED if xs[i].efetivar => .Aplicado,
-            tigerbeetle.PENDING_ALREADY_VOIDED if !xs[i].efetivar => .Aplicado,
-            _ => .Contradito,
+            tigerbeetle.CREATED => .Applied,
+            tigerbeetle.PENDING_NOT_FOUND => .NoReservation,
+            tigerbeetle.PENDING_ALREADY_POSTED if xs[i].post => .Applied,
+            tigerbeetle.PENDING_ALREADY_VOIDED if !xs[i].post => .Applied,
+            _ => .Contradicted,
         })
         i = i + 1
     }
     out
 }
 
-priv fn id_novo() -> tigerbeetle.U128 needs { std.sys.Random } fails { core.ports.Indisponivel } {
-    let b = std.sys.Random.bytes(16) ?? fail core.ports.Indisponivel { recurso: "sorteio" }
+priv fn new_id() -> tigerbeetle.U128 needs { std.sys.Random } fails { core.ports.Unavailable } {
+    let b = std.sys.Random.bytes(16) ?? fail core.ports.Unavailable { resource: "random" }
     let lo: u64 = 0
     let hi: u64 = 0
     for i in 0..8 {
@@ -112,20 +112,20 @@ priv fn id_novo() -> tigerbeetle.U128 needs { std.sys.Random } fails { core.port
 }
 
 pub layer adapters.ledger.TigerBeetle(c: tigerbeetle.Client): core.ports.Ledger needs { tigerbeetle.Native, std.sys.Random } {
-    fn reservar(xs: [core.ports.Lancamento]) -> Vec<core.ports.Reserva> fails { core.ports.Indisponivel } { lancar(c, xs, tigerbeetle.PENDING)? }
+    fn reserve(xs: [core.ports.Posting]) -> Vec<core.ports.Reservation> fails { core.ports.Unavailable } { submit(c, xs, tigerbeetle.PENDING)? }
 
-    fn transferir(xs: [core.ports.Lancamento]) -> Vec<core.ports.Reserva> fails { core.ports.Indisponivel } { lancar(c, xs, 0)? }
+    fn transfer(xs: [core.ports.Posting]) -> Vec<core.ports.Reservation> fails { core.ports.Unavailable } { submit(c, xs, 0)? }
 
-    fn concluir(xs: [core.ports.Desfecho]) -> Vec<core.ports.Efeito> fails { core.ports.Indisponivel } { adapters.ledger.concluir(c, "reserva", xs)? }
+    fn complete(xs: [core.ports.Outcome]) -> Vec<core.ports.Effect> fails { core.ports.Unavailable } { adapters.ledger.complete(c, "reservation", xs)? }
 
-    fn saldo(conta: u64) -> Option<core.ports.Saldo> fails { core.ports.Indisponivel } {
-        let achadas = try { c.lookup_accounts([id_da_conta(conta)])? } catch { e => fail indisponivel(e) }
-        let .Some(a) = achadas.get_cloned(0) else { return .None }
-        let gasto = a.debits_posted.lo + a.debits_pending.lo
-        .Some(core.ports.Saldo {
-            disponivel: if a.credits_posted.lo > gasto { a.credits_posted.lo - gasto } else { 0 }
-            a_debitar: a.debits_pending.lo
-            a_creditar: a.credits_pending.lo
+    fn balance(account: u64) -> Option<core.ports.Balance> fails { core.ports.Unavailable } {
+        let found = try { c.lookup_accounts([account_id(account)])? } catch { e => fail unavailable(e) }
+        let .Some(a) = found.get_cloned(0) else { return .None }
+        let spent = a.debits_posted.lo + a.debits_pending.lo
+        .Some(core.ports.Balance {
+            available: if a.credits_posted.lo > spent { a.credits_posted.lo - spent } else { 0 }
+            pending_debit: a.debits_pending.lo
+            pending_credit: a.credits_pending.lo
         })
     }
 }

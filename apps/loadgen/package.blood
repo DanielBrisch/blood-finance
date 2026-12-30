@@ -1,4 +1,4 @@
-/// Prepara contas fictícias, gera carga e confere o dinheiro.
+/// Sets up fictional accounts, generates load and checks the money.
 Package {
     name: "loadgen"
     entry: "loadgen.main"

@@ -1,4 +1,4 @@
-/// Processa as filas e lê a ICOM.
+/// Processes the queues and reads the ICOM.
 Package {
     name: "worker"
     entry: "worker.main"

@@ -1,0 +1,82 @@
+namespace workflows
+
+pub const QUEUE: str = "pix-flows"
+/// Waits of 2, 4, 8 and 16 s. Whatever is left goes into the next scheduled run.
+priv const ROUNDS: u64 = 5
+
+priv fn retry(e: core.ports.Unavailable) -> temporal.ActivityFailure { temporal.ActivityFailure.retryable("${e.resource}: ${e.detail}", "Unavailable") }
+
+/// Ids of stalled transactions, one per line.
+@derive(temporal.activity)
+pub fn Overdue(deadline_s: u64) -> str needs { core.reconciliation.Books } fails { temporal.ActivityFailure } {
+    std.text.join(try { core.reconciliation.Books.overdue(deadline_s)? } catch { e => fail retry(e) }, "\n")
+}
+
+/// Resends the operations to the SPI and returns those that still had no outcome.
+@derive(temporal.activity)
+pub fn Resend(ids: str) -> str needs { core.ports.Transactions, core.ports.Ledger, core.ports.Spi } fails { temporal.ActivityFailure } {
+    let list: Vec<str> = []
+    for id in ids.lines() { list.push(id.clone()) }
+    std.text.join(try { core.app.resend(list)? } catch { e => fail retry(e) }, "\n")
+}
+
+@derive(temporal.activity)
+pub fn Reconcile(_reason: str) -> str needs { core.reconciliation.Books } fails { temporal.ActivityFailure } {
+    let r = try { core.reconciliation.reconcile()? } catch { e => fail retry(e) }
+    "${if r.balanced() { "BALANCED" } else if r.unsettled > 0 { "IN_PROGRESS" } else { "MISMATCH" }} $r"
+}
+
+priv fn options() -> temporal.ActivityOptions {
+    temporal.ActivityOptions {
+        start_to_close: .Some(std.time.millis(30_000))
+        retry_policy: .Some(temporal.RetryPolicy { initial_interval: .Some(std.time.millis(1_000)), maximum_interval: .Some(std.time.millis(30_000)) })
+    }
+}
+
+/// Runs periodically. Asks the SPI again about every Pix or refund without an outcome, in batches and
+/// with growing waits. Never cancels on its own, because the money may already have left.
+@derive(temporal.workflow)
+pub fn Resolve(mut wf: temporal.WorkflowContext, deadline_s: u64) -> str fails { temporal.WorkflowError } {
+    let search = Overdue.start(mut wf, deadline_s, options())?
+    let ids = wf.wait(search)?
+    let delay: i64 = 2_000
+    for _ in 1..ROUNDS {
+        if ids.is_empty() { return "" }
+        let submission = Resend.start(mut wf, ids, options())?
+        ids = wf.wait(submission)?
+        wf.sleep_for(std.time.millis(delay))?
+        delay = delay * 2
+    }
+    ids
+}
+
+/// Compares database, ledger and SPI. The result stays in the Temporal history.
+@derive(temporal.workflow)
+pub fn Reconciliation(mut wf: temporal.WorkflowContext, reason: str) -> str fails { temporal.WorkflowError } {
+    let task = Reconcile.start(mut wf, reason, options())?
+    wf.wait(task)?
+}
+
+@derive(temporal.registry)
+pub struct Flows {
+    @temporal.registry(workflow: "Resolve")
+    resolve: Resolve.Registry = Resolve.Registry {}
+    @temporal.registry(workflow: "Reconciliation")
+    reconciliation: Reconciliation.Registry = Reconciliation.Registry {}
+    @temporal.registry(activity: "Overdue")
+    overdue: Overdue.Metadata = Overdue.Metadata {}
+    @temporal.registry(activity: "Resend")
+    resend: Resend.Metadata = Resend.Metadata {}
+    @temporal.registry(activity: "Reconcile")
+    reconcile: Reconcile.Metadata = Reconcile.Metadata {}
+}
+
+pub fn activities(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
+    needs { core.ports.Transactions, core.ports.Ledger, core.ports.Spi, core.reconciliation.Books } {
+    match task.name {
+        "Resend" => Resend.remote(mut client, task)
+        "Overdue" => Overdue.remote(mut client, task)
+        "Reconcile" => Reconcile.remote(mut client, task)
+        _ => temporal.unknown_activity(mut client, task)
+    }
+}

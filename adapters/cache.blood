@@ -1,60 +1,60 @@
-/// Redis: atalho de idempotência e cache do DICT. Qualquer falha vira ausência no cache.
+/// Redis: idempotency shortcut and DICT cache. Any failure counts as a cache miss.
 namespace adapters.cache
 
-pub struct Pool { priv livres: std.sync.Channel<redis.Client> }
+pub struct Pool { priv idle: std.sync.Channel<redis.Client> }
 
 pub bundle Io = { adapters.postgres.Io }
 
-priv const DIA_S: u64 = 86_400
+priv const DAY_S: u64 = 86_400
 priv const DICT_S: u64 = 60
 
-pub fn Pool.abrir(url: str, n: u64) -> Pool needs { Io } fails { redis.Error } {
-    let livres = std.sync.Channel.new<redis.Client>(n)
-    errdefer std.sync.Channel.close_drain(move livres, { move c => c.close() })
-    for _ in 0..n { devolver(livres, redis.Client.connect_url(url)?) }
-    Pool { livres }
+pub fn Pool.open(url: str, n: u64) -> Pool needs { Io } fails { redis.Error } {
+    let idle = std.sync.Channel.new<redis.Client>(n)
+    errdefer std.sync.Channel.close_drain(move idle, { move c => c.close() })
+    for _ in 0..n { give_back(idle, redis.Client.connect_url(url)?) }
+    Pool { idle }
 }
 
-priv fn devolver(livres: std.sync.Channel<redis.Client>, move c: redis.Client) needs { Io } {
-    match livres.try_send(move c) {
+priv fn give_back(idle: std.sync.Channel<redis.Client>, move c: redis.Client) needs { Io } {
+    match idle.try_send(move c) {
         .Ok(_) => {}
         .Err(.Full { item }) => item.close(),
         .Err(.Closed { item }) => item.close(),
     }
 }
 
-pub fn Pool.fechar(move p: Pool) needs { Io } {
-    let Pool { livres } = move p
-    std.sync.Channel.close_drain(move livres, { move c => c.close() })
+pub fn Pool.close(move p: Pool) needs { Io } {
+    let Pool { idle } = move p
+    std.sync.Channel.close_drain(move idle, { move c => c.close() })
 }
 
-priv fn ler(p: Pool, chave: str) -> Option<str> needs { Io } {
-    let c = p.livres.recv() ?? return .None
-    let r = c.get_str(chave) ?? .None
-    devolver(p.livres, move c)
+priv fn read(p: Pool, key: str) -> Option<str> needs { Io } {
+    let c = p.idle.recv() ?? return .None
+    let r = c.get_str(key) ?? .None
+    give_back(p.idle, move c)
     r
 }
 
-priv fn gravar(p: Pool, chave: str, valor: str, segundos: u64) needs { Io } {
-    let c = p.livres.recv() ?? return
-    c.set_ex(chave, valor, segundos) ?? ()
-    devolver(p.livres, move c)
+priv fn store(p: Pool, key: str, value: str, seconds: u64) needs { Io } {
+    let c = p.idle.recv() ?? return
+    c.set_ex(key, value, seconds) ?? ()
+    give_back(p.idle, move c)
 }
 
-pub layer adapters.cache.Idempotencia(cache: Pool): core.ports.Idempotencia needs { Io } {
-    fn lembrar(chave: str) -> Option<str> { ler(cache, "idem:$chave") }
-    fn guardar(chave: str, id: str) { gravar(cache, "idem:$chave", id, DIA_S) }
+pub layer adapters.cache.Idempotency(cache: Pool): core.ports.Idempotency needs { Io } {
+    fn recall(key: str) -> Option<str> { read(cache, "idem:$key") }
+    fn remember(key: str, id: str) { store(cache, "idem:$key", id, DAY_S) }
 }
 
-/// DICT simulado: tabela `chaves` do Postgres com cache curto.
-pub layer adapters.cache.Dict(cache: Pool, banco: adapters.postgres.Pool): core.ports.Dict needs { Io } {
-    fn resolver(chave: str) -> Option<core.domain.Parte> fails { core.ports.Indisponivel } {
-        if ler(cache, "dict:$chave") is .Some(j) {
-            if adapters.postgres.ler_parte(j) is .Some(p) { return .Some(p.clone()) }
+/// Simulated DICT: the Postgres `keys` table behind a short cache.
+pub layer adapters.cache.Dict(cache: Pool, database: adapters.postgres.Pool): core.ports.Dict needs { Io } {
+    fn resolve(key: str) -> Option<core.domain.Party> fails { core.ports.Unavailable } {
+        if read(cache, "dict:$key") is .Some(j) {
+            if adapters.postgres.read_party(j) is .Some(p) { return .Some(p.clone()) }
         }
-        let j = banco.texto("SELECT row_to_json(c) FROM (SELECT ispb, agencia, conta, documento, nome FROM chaves WHERE chave = $1) c", [pg.Param.text(chave)])?
+        let j = database.text("SELECT row_to_json(c) FROM (SELECT ispb, branch, account, document, name FROM keys WHERE key = $1) c", [pg.Param.text(key)])?
         if j.is_empty() { return .None }
-        gravar(cache, "dict:$chave", j, DICT_S)
-        adapters.postgres.ler_parte(j)
+        store(cache, "dict:$key", j, DICT_S)
+        adapters.postgres.read_party(j)
     }
 }

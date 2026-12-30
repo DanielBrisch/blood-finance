@@ -1,0 +1,120 @@
+namespace iso20022
+
+/// Fields of the transaction being read.
+priv struct Fields {
+    id: str = ""
+    original_id: str = ""
+    amount: u64 = 0
+    accepted_at: str = ""
+    key: str = ""
+    reason: str = ""
+    code: str = ""
+    payer: Party = Party { ispb: "", branch: "", account: "", document: "" }
+    payee: Party = Party { ispb: "", branch: "", account: "", document: "" }
+}
+
+pub fn read(bytes: [u8]) -> Message fails { Invalid } {
+    let s = xml.Scanner.new()
+    s.push(bytes)
+    s.finish()
+    let path: Vec<str> = []
+    let text = ""
+    let kind = ""
+    let head = Header { sender: "", receiver: "", id: "", created_at: std.time.Timestamp { ns: 0 } }
+    let fields = Fields {}
+    let orders: Vec<Order> = []
+    let refunds: Vec<Refund> = []
+    let statuses: Vec<Status> = []
+    while true {
+        let step = s.next() ?? fail Invalid { reason: "malformed XML" }
+        let .Token { token } = step else { break }
+        match token.kind {
+            .StartTag => {
+                path.push(std.bytes.to_str(token.local(s.buffer())) ?? "")
+                text = ""
+            }
+            .Text => { text = xml.decode(token.content(s.buffer())).trim() }
+            .EndTag => {
+                let leaf = path.pop() ?? fail Invalid { reason: "malformed XML" }
+                match leaf {
+                    "MsgDefIdr" => { kind = text.clone() }
+                    "BizMsgIdr" => { head.id = text.clone() }
+                    "CreDt" => { head.created_at = date(text)? }
+                    "Id" if path.contains("Fr") => { head.sender = text.clone() }
+                    "Id" if path.contains("To") => { head.receiver = text.clone() }
+                    "CdtTrfTxInf" => { orders.push(finish_order(std.mem.replace(mut fields, Fields {}))?) }
+                    "TxInf" => { refunds.push(finish_refund(std.mem.replace(mut fields, Fields {}))?) }
+                    "TxInfAndSts" => { statuses.push(finish_status(std.mem.replace(mut fields, Fields {}))?) }
+                    _ => field(mut fields, path, leaf, text)?,
+                }
+                text = ""
+            }
+            _ => {}
+        }
+    }
+    if !path.is_empty() { fail Invalid { reason: "incomplete XML" } }
+    let body = if kind.starts_with("pacs.008.") { Body.Orders(move orders) }
+        else if kind.starts_with("pacs.004.") { Body.Refunds(move refunds) }
+        else if kind.starts_with("pacs.002.") { Body.Statuses(move statuses) }
+        else { fail Invalid { reason: "unsupported message: $kind" } }
+    let m = Message { header: move head, body: move body }
+    if m.operations() == 0 { fail Invalid { reason: "message without transactions" } }
+    m
+}
+
+priv fn field(mut c: Fields, path: Vec<str>, leaf: str, text: str) fails { Invalid } {
+    // `<Id>` appears inside `<Id>`: the outer one closes without text.
+    if text.is_empty() { return }
+    match leaf {
+        "EndToEndId" | "RtrId" | "OrgnlInstrId" => { c.id = text.clone() }
+        "OrgnlEndToEndId" => { c.original_id = text.clone() }
+        "IntrBkSttlmAmt" | "RtrdIntrBkSttlmAmt" => { c.amount = parse_amount(text)? }
+        "AccptncDtTm" => { c.accepted_at = text.clone() }
+        "TxSts" => { c.code = text.clone() }
+        "Cd" if path.contains("Rsn") => { c.reason = text.clone() }
+        "Id" if path.contains("Prxy") => { c.key = text.clone() }
+        "Nm" if path.contains("Dbtr") => { c.payer.name = text.clone() }
+        "Id" if path.contains("Dbtr") => { c.payer.document = text.clone() }
+        "Id" if path.contains("DbtrAcct") => { c.payer.account = text.clone() }
+        "Issr" if path.contains("DbtrAcct") => { c.payer.branch = text.clone() }
+        "MmbId" if path.contains("DbtrAgt") => { c.payer.ispb = text.clone() }
+        "Id" if path.contains("Cdtr") => { c.payee.document = text.clone() }
+        "Id" if path.contains("CdtrAcct") => { c.payee.account = text.clone() }
+        "Issr" if path.contains("CdtrAcct") => { c.payee.branch = text.clone() }
+        "MmbId" if path.contains("CdtrAgt") => { c.payee.ispb = text.clone() }
+        _ => {}
+    }
+}
+
+priv fn date(s: str) -> std.time.Timestamp fails { Invalid } {
+    std.time.parse_rfc3339(s) ?? fail Invalid { reason: "date" }
+}
+
+priv fn finish_order(move c: Fields) -> Order fails { Invalid } {
+    if !valid_id(c.id, 69) { fail Invalid { reason: "EndToEndId" } }
+    if c.payer.ispb.is_empty() || c.payee.ispb.is_empty() || c.payee.account.is_empty() { fail Invalid { reason: "order parties" } }
+    let accepted_at = date(c.accepted_at)?
+    let Fields { id, amount, key, payer, payee, .. } = move c
+    Order { id, amount, accepted_at, payer, payee, key }
+}
+
+priv fn finish_refund(move c: Fields) -> Refund fails { Invalid } {
+    if !valid_id(c.id, 68) || !valid_id(c.original_id, 69) { fail Invalid { reason: "RtrId" } }
+    let Fields { id, original_id, amount, reason, payer, payee, .. } = move c
+    Refund { id, original_id, amount, refunder_ispb: payer.ispb.clone(), payee_ispb: payee.ispb.clone(), reason }
+}
+
+priv fn finish_status(move c: Fields) -> Status fails { Invalid } {
+    let code = match c.code {
+        "ACSP" => Code.ACSP,
+        "ACCC" => Code.ACCC,
+        "ACSC" => Code.ACSC,
+        "RJCT" => Code.RJCT,
+        _ => fail Invalid { reason: "TxSts" },
+    }
+    if !valid_id(c.original_id, 69) { fail Invalid { reason: "OrgnlEndToEndId" } }
+    let Fields { id, original_id, reason, .. } = move c
+    if id.is_empty() || id == original_id { return Status { id: original_id, code, reason } }
+    if !valid_id(id, 68) { fail Invalid { reason: "OrgnlInstrId" } }
+    Status { id, original_id, code, reason }
+}
