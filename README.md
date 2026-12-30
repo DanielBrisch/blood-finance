@@ -1,4 +1,19 @@
-# Blood Finance
+<p align="center">
+  <a href="https://blood-lang.org"><img src="docs/logos/blood-wordmark.svg" alt="Blood" width="300"></a>
+</p>
+
+<h1 align="center">Blood Finance</h1>
+
+<table align="center">
+  <tr>
+    <td align="center" width="120"><a href="https://blood-lang.org"><img src="docs/logos/blood.svg" alt="Blood" width="48" height="48"><br>Blood</a></td>
+    <td align="center" width="120"><a href="https://tigerbeetle.com"><img src="docs/logos/tigerbeetle.png" alt="TigerBeetle" width="48" height="48"><br>TigerBeetle</a></td>
+    <td align="center" width="120"><a href="https://www.postgresql.org"><img src="docs/logos/postgresql.svg" alt="PostgreSQL" width="48" height="48"><br>PostgreSQL</a></td>
+    <td align="center" width="120"><a href="https://redis.io"><img src="docs/logos/redis.svg" alt="Redis" width="48" height="48"><br>Redis</a></td>
+    <td align="center" width="120"><a href="https://www.rabbitmq.com"><img src="docs/logos/rabbitmq.svg" alt="RabbitMQ" width="48" height="48"><br>RabbitMQ</a></td>
+    <td align="center" width="120"><a href="https://temporal.io"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/logos/temporal-dark.svg"><img src="docs/logos/temporal.svg" alt="Temporal" width="48" height="48"></picture><br>Temporal</a></td>
+  </tr>
+</table>
 
 A high-volume Pix simulator, incoming and outgoing, written in [Blood](https://blood-lang.org). Pix is Brazil's instant payment system. This project plays the part of a payment provider (PSP) and ships with a simulated Central Bank settlement system (SPI) that follows the Central Bank of Brazil (Bacen) manuals.
 
@@ -127,3 +142,5 @@ The bottleneck is the disk, not the CPU. Postgres, TigerBeetle and RabbitMQ all 
 ## License
 
 [MIT](LICENSE)
+
+The logos in `docs/logos` belong to their respective owners and are not covered by this license.
