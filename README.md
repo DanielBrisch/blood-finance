@@ -60,6 +60,8 @@ apps/spi-sim     simulated Central Bank
 apps/loadgen     sets up accounts, generates load and checks the money
 ```
 
+GitHub does not recognize Blood yet, so `.blood` files are counted as Rust.
+
 ## Running
 
 You need Linux with glibc (or WSL2) and:

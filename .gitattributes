@@ -1,2 +1,3 @@
+*.blood linguist-language=Rust
 *.sql linguist-detectable=false
 *.sh linguist-detectable=false
