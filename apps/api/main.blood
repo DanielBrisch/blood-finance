@@ -1,0 +1,17 @@
+namespace api
+
+pub fn main() fails { pg.Error, redis.Error, tigerbeetle.Error, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks } {
+        let c = adapters.Config.do_ambiente()
+        let banco = adapters.postgres.Pool.abrir(c.postgres_url, c.postgres_conexoes)?
+        defer banco.fechar()
+        let cache = adapters.cache.Pool.abrir(c.redis_url, c.postgres_conexoes)?
+        defer cache.fechar()
+        let tb = tigerbeetle.Client.open(0, c.tigerbeetle)?
+        defer tb.close()
+        let trabalhadores = std.num.min(adapters.numero("API_TAREFAS", 128), http.WorkerPool.max_workers())
+        provide { adapters.postgres.Transacoes(banco, c.ispb), adapters.ledger.TigerBeetle(tb), adapters.cache.Idempotencia(cache), adapters.cache.Dict(cache, banco) } {
+            provide { adapters.api.Rotas, adapters.api.Tratador(c.ispb) } { adapters.api.servir(c.api_porta, trabalhadores)? }
+        }
+    }
+}

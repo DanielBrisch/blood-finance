@@ -1,0 +1,15 @@
+/// Banco Central simulado: ICOM, regras do SPI e Contas PI.
+Package {
+    name: "spi_sim"
+    entry: "spi_sim.main"
+    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "adapters", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "core", caps: [.Clock, .Random] }
+        Dep { name: "iso20022" }
+        Dep { name: "icom" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tigerbeetle", source: .Git { url: "https://github.com/DanielBrisch/blood", branch: "feat/tigerbeetle", path: "pkg/tigerbeetle" }, allow_ffi: true }
+    ]
+}

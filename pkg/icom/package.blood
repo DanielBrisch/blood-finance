@@ -1,0 +1,2 @@
+/// Formato de transporte da ICOM, segundo o Manual das Interfaces de Comunicação do Pix.
+Package { name: "icom", caps: [] }

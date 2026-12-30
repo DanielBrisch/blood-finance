@@ -1,0 +1,7 @@
+/// Mensagens ISO 20022 do SPI: pacs.008, pacs.004 e pacs.002 (Catálogo de Serviços do SFN 5.13.2).
+Package {
+    name: "iso20022"
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [Dep { name: "xml", source: .Blood }]
+}

@@ -1,0 +1,17 @@
+/// Prepara contas fictícias, gera carga e confere o dinheiro.
+Package {
+    name: "loadgen"
+    entry: "loadgen.main"
+    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "adapters", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "core", caps: [.Clock, .Random] }
+        Dep { name: "iso20022" }
+        Dep { name: "icom" }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tigerbeetle", source: .Git { url: "https://github.com/DanielBrisch/blood", branch: "feat/tigerbeetle", path: "pkg/tigerbeetle" }, allow_ffi: true }
+    ]
+}

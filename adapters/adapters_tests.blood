@@ -1,0 +1,129 @@
+/// Exigem Postgres com a migração aplicada, Redis e TigerBeetle no ar: veja o README.
+namespace adapters
+
+priv const NOS: str = "11111111"
+
+bundle Rede = { std.sys.Host, tigerbeetle.Native }
+
+/// Número novo a cada execução: os serviços guardam os dados anteriores.
+priv fn novo() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let n: u64 = 0
+    for b in std.sys.Random.bytes(6)? { n = (n << 8) | b.to_u64() }
+    n * 100 + 1
+}
+
+priv fn parte(ispb: str, n: u64) -> core.domain.Parte {
+    core.domain.Parte { ispb: ispb.clone(), agencia: "0001", conta: "$n", documento: "$n", nome: "Cliente \"$n\"" }
+}
+
+priv fn pix(id: str, direcao: core.domain.Direcao, conta: u64, valor: u64) -> core.domain.Transacao {
+    core.domain.Transacao { id: id.clone(), direcao, conta, valor, pagador: parte("22222222", 5), recebedor: parte(NOS, conta), criada_em: std.time.Timestamp { ns: 1_798_588_800_123_000_000 } }
+}
+
+test "Postgres guarda, deduplica e só avança estados" {
+    provide { Rede } {
+        let c = Config.do_ambiente()
+        let pool = adapters.postgres.Pool.abrir(c.postgres_url, 2)?
+        defer pool.fechar()
+        provide { adapters.postgres.Transacoes(pool, NOS) } {
+            let n = novo()?
+            let _ = pool.texto("INSERT INTO contas (id, agencia, conta, documento, nome) VALUES ($1::bigint, '0001', $1, $1, 'Ana')", [pg.Param.text("$n")])?
+            assert core.ports.Transacoes.conta(n)?.is_some() && core.ports.Transacoes.conta(n + 1)?.is_none()
+            let achadas = core.ports.Transacoes.contas([parte(NOS, n + 1), parte(NOS, n)])?
+            assert achadas[0].is_none() && achadas[1].is_some()
+
+            let t = pix("T$n", .Saida, n, 100)
+            assert core.ports.Transacoes.criar(t, "k$n")? == .Nova
+            assert core.ports.Transacoes.criar(pix("X$n", .Saida, n, 100), "k$n")? == .Repetida(t.clone())
+            assert core.ports.Transacoes.buscar([t.id.clone(), "nada"])? == [t.clone()]
+            assert pool.texto("SELECT count(*) FROM outbox WHERE id = $1", [pg.Param.text(t.id)])? == "1"
+            let _ = pool.texto("DELETE FROM outbox WHERE id = $1", [pg.Param.text(t.id)])?
+
+            core.ports.Transacoes.avancar([core.ports.Mudanca { id: t.id.clone(), estado: .Pendente }])?
+            core.ports.Transacoes.avancar([core.ports.Mudanca { id: t.id.clone(), estado: .Liquidada }, core.ports.Mudanca { id: t.id.clone(), estado: .Pendente }])?
+            core.ports.Transacoes.avancar([core.ports.Mudanca { id: t.id.clone(), estado: .Rejeitada, motivo: "AB03" }])?
+            assert core.ports.Transacoes.buscar([t.id.clone()])?[0].estado == .Liquidada
+
+            let e = pix("E$n", .Entrada, n, 7)
+            assert core.ports.Transacoes.registrar([e.clone(), e.clone()])?.len() == 1
+            assert core.ports.Transacoes.registrar([core.domain.Transacao { valor: 9, ..e.clone() }])?[0].valor == 7
+        }
+    }
+}
+
+test "Postgres não deixa devoluções simultâneas passarem do original" {
+    provide { Rede, std.tasks.PoolTasks } {
+        let c = Config.do_ambiente()
+        let pool = adapters.postgres.Pool.abrir(c.postgres_url, 8)?
+        defer pool.fechar()
+        provide { adapters.postgres.Transacoes(pool, NOS) } {
+            let n = novo()?
+            let original = pix("O$n", .Entrada, n, 100)
+            let _ = core.ports.Transacoes.registrar([original.clone()])?
+            core.ports.Transacoes.avancar([core.ports.Mudanca { id: original.id.clone(), estado: .Liquidada }])?
+            let tentativas: Vec<u64> = [i for i in 0..20]
+            let feitas = std.tasks.par_map(tentativas, { i =>
+                let d = core.domain.Transacao { id_original: "O$n", tipo: .Devolucao, ..pix("D$n-$i", .Saida, n, 30) }
+                (try core.ports.Transacoes.criar(d, "d$n-$i")) is .Ok(.Nova)
+            })
+            assert feitas.filter({ ok => ok == true }).len() == 3
+            assert core.ports.Transacoes.buscar([original.id.clone()])?[0].devolvido == 90
+            let aceitas = pool.texto("SELECT min(id) FROM transacoes WHERE id_original = $1", [pg.Param.text(original.id)])?
+            core.ports.Transacoes.avancar([core.ports.Mudanca { id: aceitas, estado: .Rejeitada }])?
+            assert core.ports.Transacoes.buscar([original.id.clone()])?[0].devolvido == 60
+            let _ = pool.texto("DELETE FROM outbox WHERE id LIKE $1", [pg.Param.text("D$n-%")])?
+        }
+    }
+}
+
+test "Redis lembra chaves e o DICT responde do cache" {
+    provide { Rede } {
+        let c = Config.do_ambiente()
+        let banco = adapters.postgres.Pool.abrir(c.postgres_url, 1)?
+        defer banco.fechar()
+        let cache = adapters.cache.Pool.abrir(c.redis_url, 1)?
+        defer cache.fechar()
+        provide { adapters.cache.Idempotencia(cache), adapters.cache.Dict(cache, banco) } {
+            let n = novo()?
+            assert core.ports.Idempotencia.lembrar("k$n").is_none()
+            core.ports.Idempotencia.guardar("k$n", "E1")
+            assert core.ports.Idempotencia.lembrar("k$n") == .Some("E1")
+            assert core.ports.Dict.resolver("c$n")?.is_none()
+            let _ = banco.texto("INSERT INTO chaves VALUES ($1, '22222222', '0001', '5', '5', 'Bia')", [pg.Param.text("c$n")])?
+            assert core.ports.Dict.resolver("c$n")?.is_some()
+            let _ = banco.texto("DELETE FROM chaves WHERE chave = $1", [pg.Param.text("c$n")])?
+            assert core.ports.Dict.resolver("c$n")?.is_some()
+        }
+    }
+}
+
+test "TigerBeetle reserva, conclui uma vez só e nunca deixa o cliente negativo" {
+    provide { Rede } {
+        let c = tigerbeetle.Client.open(0, Config.do_ambiente().tigerbeetle)?
+        defer c.close()
+        provide { adapters.ledger.TigerBeetle(c) } {
+            let n = novo()?
+            let _ = c.create_accounts([
+                tigerbeetle.Account { id: adapters.ledger.id_da_conta(core.ports.CONTA_PI), ledger: adapters.ledger.LIVRO_PSP, code: adapters.ledger.CODIGO_PI },
+                tigerbeetle.Account { id: adapters.ledger.id_da_conta(n), ledger: adapters.ledger.LIVRO_PSP, code: adapters.ledger.CODIGO_CLIENTE, flags: tigerbeetle.DEBITS_MUST_NOT_EXCEED_CREDITS },
+            ])?
+            let entra = core.ports.Lancamento { id: "in$n", debito: core.ports.CONTA_PI, credito: n, valor: 100 }
+            let sai = core.ports.Lancamento { id: "a$n", debito: n, credito: core.ports.CONTA_PI, valor: 70 }
+            let demais = core.ports.Lancamento { id: "b$n", debito: n, credito: core.ports.CONTA_PI, valor: 31 }
+            assert core.ports.Ledger.transferir([entra.clone(), entra])? == [.Feita, .Feita]
+            assert core.ports.Ledger.reservar([sai.clone(), demais.clone()])? == [.Feita, .SemSaldo]
+            assert core.ports.Ledger.reservar([sai, demais])? == [.Feita, .SemSaldo]
+            assert core.ports.Ledger.saldo(n)? == .Some(core.ports.Saldo { disponivel: 30, a_debitar: 70, a_creditar: 0 })
+            let efetiva = core.ports.Desfecho { id: "a$n", efetivar: true }
+            let cancela = core.ports.Desfecho { id: "a$n", efetivar: false }
+            let nada = core.ports.Desfecho { id: "z$n", efetivar: false }
+            assert core.ports.Ledger.concluir([cancela.clone(), cancela, efetiva, nada])? == [.Aplicado, .Aplicado, .Contradito, .SemReserva]
+            // Um cancelamento que chega antes da reserva não pode impedir o cancelamento seguinte.
+            let c1 = core.ports.Desfecho { id: "c$n", efetivar: false }
+            assert core.ports.Ledger.concluir([c1.clone()])? == [.SemReserva]
+            assert core.ports.Ledger.reservar([core.ports.Lancamento { id: "c$n", debito: n, credito: core.ports.CONTA_PI, valor: 10 }])? == [.Feita]
+            assert core.ports.Ledger.concluir([c1])? == [.Aplicado]
+            assert core.ports.Ledger.saldo(n)? == .Some(core.ports.Saldo { disponivel: 100, a_debitar: 0, a_creditar: 0 })
+        }
+    }
+}

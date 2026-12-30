@@ -1,0 +1,120 @@
+/// Mensagens do SPI: ordem de pagamento (pacs.008), devolução (pacs.004) e situação (pacs.002).
+/// A ordem dos campos segue os XSD do Catálogo de Serviços do SFN 5.13.2.
+namespace iso20022
+
+/// Limite do catálogo para mensagens prioritárias.
+pub const MAX_TRANSACOES: u64 = 10
+pub const ISPB_SPI: str = "00038166"
+
+@derive(Eq, Show)
+pub struct Cabecalho { pub de: str, pub para: str, pub id: str, pub criada_em: std.time.Timestamp }
+
+/// Pagador ou recebedor.
+@derive(Eq, Show)
+pub struct Parte {
+    pub ispb: str
+    pub agencia: str
+    pub conta: str
+    pub documento: str
+    pub nome: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Ordem {
+    pub id: str
+    /// Em centavos.
+    pub valor: u64
+    pub aceita_em: std.time.Timestamp
+    pub pagador: Parte
+    pub recebedor: Parte
+    /// Chave Pix; vazia quando os dados da conta foram digitados.
+    pub chave: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Devolucao {
+    pub id: str
+    pub id_original: str
+    pub valor: u64
+    pub ispb_devolvedor: str
+    pub ispb_recebedor: str
+    pub motivo: str = "MD06"
+}
+
+@derive(Copy, Eq)
+pub enum Codigo {
+    /// Aceita pelo PSP recebedor.
+    ACSP
+    /// Liquidada; aviso ao PSP recebedor.
+    ACCC
+    /// Liquidada; aviso ao PSP pagador.
+    ACSC
+    RJCT
+}
+
+impl std.Show for Codigo {
+    fn show(c: Codigo, mut out: str) {
+        out.push(match c { .ACSP => "ACSP", .ACCC => "ACCC", .ACSC => "ACSC", .RJCT => "RJCT" })
+    }
+}
+
+@derive(Eq, Show)
+pub struct Situacao {
+    /// IdFimAFim do Pix ou IdDevolucao da devolução.
+    pub id: str
+    /// IdFimAFim do Pix devolvido; vazio quando a situação é do próprio Pix.
+    pub id_original: str = ""
+    pub codigo: Codigo
+    pub motivo: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Corpo { Ordens(Vec<Ordem>), Devolucoes(Vec<Devolucao>), Situacoes(Vec<Situacao>) }
+
+@derive(Eq, Show)
+pub struct Mensagem { pub cabecalho: Cabecalho, pub corpo: Corpo }
+
+@derive(Eq, Show)
+pub struct Invalida { pub motivo: str }
+
+/// Quantidade de operações, que o SPI usa no controle de tráfego.
+pub fn Mensagem.operacoes(m: Mensagem) -> u64 {
+    match m.corpo {
+        .Ordens(xs) => xs.len(),
+        .Devolucoes(xs) => xs.len(),
+        .Situacoes(xs) => xs.len(),
+    }
+}
+
+/// `123456` centavos vira `1234.56`.
+pub fn formatar_valor(centavos: u64) -> str {
+    let resto = centavos % 100
+    let zero = if resto < 10 { "0" } else { "" }
+    "${centavos / 100}.$zero$resto"
+}
+
+pub fn ler_valor(s: str) -> u64 fails { Invalida } {
+    let partes = s.split(".")
+    if partes.len() > 2 || partes[0].is_empty() { fail Invalida { motivo: "valor" } }
+    let inteiros = numero(partes[0])?
+    let centavos: u64 = 0
+    if partes.len() == 2 {
+        centavos = match partes[1].len() {
+            1 => numero(partes[1])? * 10,
+            2 => numero(partes[1])?,
+            _ => fail Invalida { motivo: "valor" },
+        }
+    }
+    if inteiros > 9_999_999_999_999_999 { fail Invalida { motivo: "valor" } }
+    inteiros * 100 + centavos
+}
+
+priv fn numero(s: str) -> u64 fails { Invalida } { std.num.parse_u64(s) ?? fail Invalida { motivo: "número" } }
+
+/// `AAAA-MM-DDThh:mm:ss.sssZ`, o único formato que o catálogo aceita.
+pub fn formatar_data(t: std.time.Timestamp) -> str {
+    let ms = (t.ns / 1_000_000) % 1_000
+    let zeros = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+    let base = std.time.format_civil(std.time.utc(t), "%Y-%m-%dT%H:%M:%S")
+    "$base.$zeros${ms}Z"
+}

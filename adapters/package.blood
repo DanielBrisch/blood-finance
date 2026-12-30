@@ -1,0 +1,17 @@
+/// Adapters: ligam as portas do núcleo aos serviços reais.
+Package {
+    name: "adapters"
+    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Random] }
+        Dep { name: "iso20022" }
+        Dep { name: "icom" }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "amqp", source: .Git { url: "https://github.com/infinitytmbots/amqp.blood", tag: "v0.1.2" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tigerbeetle", source: .Git { url: "https://github.com/DanielBrisch/blood", branch: "feat/tigerbeetle", path: "pkg/tigerbeetle" }, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,92 @@
+/// Portas: o que o núcleo precisa do mundo. Cada adapter é uma `layer`.
+namespace core.ports
+
+/// O recurso não respondeu. A operação pode ter sido aplicada; todas podem ser repetidas.
+@derive(Eq, Show)
+pub struct Indisponivel { pub recurso: str, pub detalhe: str = "" }
+
+/// Conta PI do PSP, contrapartida de tudo que entra ou sai.
+pub const CONTA_PI: u64 = 0
+
+@derive(Eq, Show)
+pub struct Lancamento { pub id: str, pub debito: u64, pub credito: u64, pub valor: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Reserva { Feita, SemSaldo, Recusada }
+
+@derive(Eq, Show)
+pub struct Desfecho { pub id: str, pub efetivar: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Efeito {
+    /// O desfecho vale, agora ou por uma chamada anterior.
+    Aplicado
+    /// Nunca houve reserva com esse id.
+    SemReserva
+    /// A reserva já teve o desfecho contrário.
+    Contradito
+}
+
+@derive(Copy, Eq, Show)
+pub struct Saldo { pub disponivel: u64, pub a_debitar: u64, pub a_creditar: u64 }
+
+/// Dono do dinheiro. As operações são idempotentes pelo id da transação.
+pub shareable service Ledger {
+    fn reservar(xs: [Lancamento]) -> Vec<Reserva> fails { Indisponivel }
+    fn concluir(xs: [Desfecho]) -> Vec<Efeito> fails { Indisponivel }
+    /// Move o valor de uma vez, sem reserva.
+    fn transferir(xs: [Lancamento]) -> Vec<Reserva> fails { Indisponivel }
+    fn saldo(conta: u64) -> Option<Saldo> fails { Indisponivel }
+}
+
+@derive(Eq, Show)
+pub enum Criacao {
+    Nova
+    /// A mesma chave de idempotência já criou esta transação.
+    Repetida(core.domain.Transacao)
+    /// Devolução que passaria do valor original.
+    ExcedeOriginal
+}
+
+@derive(Eq, Show)
+pub struct Mudanca { pub id: str, pub estado: core.domain.Estado, pub motivo: str = "" }
+
+pub shareable service Transacoes {
+    /// Grava e agenda o processamento na mesma transação do banco. Em uma devolução, também soma
+    /// o valor ao `devolvido` do original, sem deixar passar do total.
+    fn criar(t: core.domain.Transacao, chave_idempotencia: str) -> Criacao fails { Indisponivel }
+    fn buscar(ids: [str]) -> Vec<core.domain.Transacao> fails { Indisponivel }
+    /// Grava o que chegou do SPI e devolve o que está gravado, que pode ser de uma entrega anterior.
+    fn registrar(xs: [core.domain.Transacao]) -> Vec<core.domain.Transacao> fails { Indisponivel }
+    /// Avança o estado e nunca volta. Uma devolução rejeitada libera o `devolvido` do original.
+    fn avancar(xs: [Mudanca]) fails { Indisponivel }
+    fn conta(id: u64) -> Option<core.domain.Conta> fails { Indisponivel }
+    /// Uma resposta por parte, na mesma ordem.
+    fn contas(partes: [core.domain.Parte]) -> Vec<Option<core.domain.Conta>> fails { Indisponivel }
+}
+
+/// Diretório de chaves Pix (DICT).
+pub shareable service Dict {
+    fn resolver(chave: str) -> Option<core.domain.Parte> fails { Indisponivel }
+}
+
+/// Atalho para repetições. Pode esquecer ou falhar: a garantia é de `Transacoes.criar`.
+pub shareable service Idempotencia {
+    fn lembrar(chave: str) -> Option<str>
+    fn guardar(chave: str, id: str)
+}
+
+@derive(Eq, Show)
+pub struct Resposta { pub id: str, pub id_original: str = "", pub motivo: str = "" }
+
+@derive(Eq, Show)
+pub enum Envio {
+    Transacao(core.domain.Transacao)
+    /// Aceite ou rejeição, conforme `motivo`, de algo que recebemos.
+    Resposta(Resposta)
+}
+
+pub shareable service Spi {
+    /// Entrega ao SPI. Repetir a mesma operação é seguro e recebe a mesma resposta.
+    fn enviar(xs: [Envio]) fails { Indisponivel }
+}

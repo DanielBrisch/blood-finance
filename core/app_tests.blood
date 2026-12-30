@@ -1,0 +1,200 @@
+namespace core.app
+
+bundle Memoria = { LedgerMem, TransacoesMem, DictMem, IdempotenciaMem, EnviadosMem, SpiMem, std.sys.Clock.Live, std.sys.Random.Live }
+
+priv fn depositar(conta: u64, valor: u64) needs { core.ports.Ledger } fails { core.ports.Indisponivel } {
+    let _ = core.ports.Ledger.transferir([core.ports.Lancamento { id: "deposito$conta", debito: core.ports.CONTA_PI, credito: conta, valor }])?
+}
+
+priv fn disponivel(conta: u64) -> u64 needs { core.ports.Ledger } fails { core.ports.Indisponivel } {
+    (core.ports.Ledger.saldo(conta)? ?? core.ports.Saldo { disponivel: 0, a_debitar: 0, a_creditar: 0 }).disponivel
+}
+
+priv fn estado(id: str) -> core.domain.Transacao needs { core.ports.Transacoes } fails { core.ports.Indisponivel } {
+    core.ports.Transacoes.buscar([id.clone()])?[0].clone()
+}
+
+priv fn pede(p: Pedido, chave: str) -> Option<core.domain.Transacao>
+    needs { core.ports.Transacoes, core.ports.Dict, core.ports.Idempotencia, std.sys.Clock, std.sys.Random } { try solicitar_pix(NOS, p, chave) }
+
+priv fn devolve(id: str, valor: u64, chave: str) -> Option<core.domain.Transacao>
+    needs { core.ports.Transacoes, core.ports.Idempotencia, std.sys.Clock, std.sys.Random } { try solicitar_devolucao(NOS, id, valor, chave) }
+
+priv fn liquidada(id: str) -> core.ports.Mudanca { core.ports.Mudanca { id: id.clone(), estado: .Liquidada } }
+priv fn rejeitada(id: str, motivo: str) -> core.ports.Mudanca { core.ports.Mudanca { id: id.clone(), estado: .Rejeitada, motivo: motivo.clone() } }
+
+priv fn chegada(id: str, conta: str, valor: u64) -> core.domain.Transacao needs { std.sys.Clock } {
+    core.domain.Transacao { id: id.clone(), direcao: .Entrada, conta: 0, valor, pagador: parte(OUTRO, "900"), recebedor: parte(NOS, conta), criada_em: std.sys.Clock.wall() }
+}
+
+test "Pix de saída reserva, envia e debita só na confirmação" {
+    provide { Memoria } {
+        depositar(1, 1_000)?
+        let t = solicitar_pix(NOS, Pedido { conta: 1, valor: 600, chave: "bia@outro" }, "k1")?
+        assert t.direcao == .Saida && disponivel(1)? == 1_000
+        processar_saidas([t.id.clone()])?
+        processar_saidas([t.id.clone()])?
+        assert disponivel(1)? == 400 && estado(t.id)?.estado == .Pendente
+        assert Enviados.tirar().len() == 2
+        assert reenviar([t.id.clone()])? == [t.id.clone()] && disponivel(1)? == 400
+        concluir([liquidada(t.id)])?
+        concluir([liquidada(t.id), rejeitada(t.id, "AB03")])?
+        assert disponivel(1)? == 400 && estado(t.id)?.estado == .Liquidada
+    }
+}
+
+test "Pix rejeitado devolve o saldo, e sem saldo nada é enviado" {
+    provide { Memoria } {
+        depositar(1, 1_000)?
+        let a = solicitar_pix(NOS, Pedido { conta: 1, valor: 900, chave: "bia@outro" }, "a")?
+        let b = solicitar_pix(NOS, Pedido { conta: 1, valor: 200, chave: "bia@outro" }, "b")?
+        processar_saidas([a.id.clone(), b.id.clone()])?
+        assert estado(b.id)?.motivo == core.domain.SEM_SALDO && Enviados.tirar().len() == 1
+        concluir([rejeitada(a.id, "AC03")])?
+        assert disponivel(1)? == 1_000 && estado(a.id)?.motivo == "AC03"
+    }
+}
+
+test "a mesma chave de idempotência devolve o mesmo Pix, e outro pedido é recusado" {
+    provide { Memoria } {
+        let a = solicitar_pix(NOS, Pedido { conta: 1, valor: 10, chave: "bia@outro" }, "k")?
+        assert solicitar_pix(NOS, Pedido { conta: 1, valor: 10, chave: "bia@outro" }, "k")?.id == a.id
+        assert solicitar_pix(NOS, Pedido { conta: 2, valor: 10, chave: "bia@outro" }, "k")?.id != a.id
+        assert pede(Pedido { conta: 1, valor: 11, chave: "bia@outro" }, "k") is .None
+    }
+}
+
+test "pedidos inválidos são recusados" {
+    provide { Memoria } {
+        for p in [
+            Pedido { conta: 1, valor: 0, chave: "bia@outro" },
+            Pedido { conta: 1, valor: VALOR_MAXIMO + 1, chave: "bia@outro" },
+            Pedido { conta: 3, valor: 1, chave: "bia@outro" },
+            Pedido { conta: 9, valor: 1, chave: "bia@outro" },
+            Pedido { conta: 1, valor: 1, chave: "ninguem" },
+            Pedido { conta: 1, valor: 1 },
+            Pedido { conta: 1, valor: 1, chave: "tres@nos" },
+            Pedido { conta: 2, valor: 1, chave: "dois@nos" },
+        ] { assert pede(p, "k") is .None }
+    }
+}
+
+test "Pix entre clientes nossos liquida sem passar pelo SPI" {
+    provide { Memoria } {
+        depositar(1, 100)?
+        let t = solicitar_pix(NOS, Pedido { conta: 1, valor: 70, chave: "dois@nos" }, "k")?
+        processar_saidas([t.id.clone()])?
+        processar_saidas([t.id.clone()])?
+        assert disponivel(1)? == 30 && disponivel(2)? == 70
+        assert estado(t.id)?.estado == .Liquidada && Enviados.tirar().is_empty()
+        let d = solicitar_devolucao(NOS, t.id, 70, "d")?
+        processar_saidas([d.id.clone()])?
+        assert disponivel(1)? == 100 && disponivel(2)? == 0
+    }
+}
+
+test "Pix de entrada credita só depois da confirmação, mesmo com mensagens repetidas" {
+    provide { Memoria } {
+        let x = chegada("E1", "1", 500)
+        receber([x.clone()])?
+        receber([x.clone()])?
+        assert disponivel(1)? == 0 && core.ports.Ledger.saldo(1)?.unwrap_or(core.ports.Saldo { disponivel: 0, a_debitar: 0, a_creditar: 0 }).a_creditar == 500
+        for e in Enviados.tirar() { assert e == core.ports.Envio.Resposta(core.ports.Resposta { id: "E1" }) }
+        concluir([liquidada("E1")])?
+        receber([x.clone()])?
+        concluir([liquidada("E1")])?
+        assert disponivel(1)? == 500 && estado("E1")?.estado == .Liquidada
+    }
+}
+
+test "Pix de entrada inválido é rejeitado com o código do catálogo" {
+    provide { Memoria } {
+        let documento = chegada("E3", "1", 1)
+        documento.recebedor.documento = "outro"
+        receber([chegada("E1", "9", 1), chegada("E2", "3", 1), documento, chegada("E4", "2", 7)])?
+        let motivos = Enviados.tirar().map({ e => match e { .Resposta(r) => r.motivo.clone(), .Transacao(_) => "?" } })
+        assert motivos == ["AC03", "AC07", "BE01", ""]
+        concluir([rejeitada("E1", "AC03"), rejeitada("E4", "AB03")])?
+        assert disponivel(2)? == 0 && estado("E4")?.estado == .Rejeitada
+    }
+}
+
+test "devoluções parciais nunca passam do valor original" {
+    provide { Memoria } {
+        receber([chegada("E1", "1", 100)])?
+        assert devolve("E1", 10, "cedo") is .None
+        concluir([liquidada("E1")])?
+        let a = solicitar_devolucao(NOS, "E1", 60, "a")?
+        assert solicitar_devolucao(NOS, "E1", 60, "a")?.id == a.id
+        assert devolve("E1", 41, "b") is .None
+        processar_saidas([a.id.clone()])?
+        assert disponivel(1)? == 40
+        concluir([rejeitada(a.id, "ED05")])?
+        let c = solicitar_devolucao(NOS, "E1", 100, "c")?
+        processar_saidas([c.id.clone()])?
+        concluir([liquidada(c.id)])?
+        assert disponivel(1)? == 0
+        assert devolve("E1", 1, "d") is .None
+        assert devolve(c.id, 1, "e") is .None
+    }
+}
+
+test "devolução recebida credita quem pagou, até o valor original" {
+    provide { Memoria } {
+        depositar(1, 100)?
+        let t = solicitar_pix(NOS, Pedido { conta: 1, valor: 100, chave: "bia@outro" }, "k")?
+        processar_saidas([t.id.clone()])?
+        concluir([liquidada(t.id)])?
+        let d = chegada("D1", "", 80)
+        d.tipo = .Devolucao
+        d.id_original = t.id.clone()
+        let excede = d.clone()
+        excede.id = "D2"
+        let orfa = d.clone()
+        orfa.id = "D3"
+        orfa.id_original = "E9"
+        receber([d, excede, orfa])?
+        assert estado("D2")?.motivo == "AM09" && estado("D3")?.motivo == "ED05"
+        concluir([liquidada("D1")])?
+        assert disponivel(1)? == 80 && estado(t.id)?.devolvido == 80
+    }
+}
+
+test "prazo de 90 dias para devolver" {
+    let dia: i64 = 86_400_000_000_000
+    let t = core.domain.Transacao { id: "E1", direcao: .Entrada, conta: 1, valor: 10, pagador: parte(OUTRO, "1"), recebedor: parte(NOS, "1"), estado: .Liquidada, criada_em: std.time.Timestamp { ns: 0 } }
+    assert (try core.domain.validar_devolucao(t, 10, std.time.Timestamp { ns: 90 * dia })) is .Ok(_)
+    assert (try core.domain.validar_devolucao(t, 10, std.time.Timestamp { ns: 90 * dia + 1 })) is .Err(.ForaDoPrazo)
+}
+
+test "reenviar uma entrada refaz a reserva antes de aceitar" {
+    provide { Memoria } {
+        let x = chegada("E22222222202612291200aaaaaaaaaaa", "1", 50)
+        // Queda entre gravar a chegada e reservar o valor.
+        let gravada = core.domain.Transacao { conta: 1, ..x.clone() }
+        let _ = core.ports.Transacoes.registrar([gravada])?
+        assert reenviar([x.id.clone(), "nada"])? == [x.id.clone()]
+        concluir([liquidada(x.id)])?
+        assert disponivel(1)? == 50 && estado(x.id)?.estado == .Liquidada
+        assert reenviar([x.id.clone()])?.is_empty()
+    }
+}
+
+test "rejeição do SPI não deixa reserva presa, em qualquer ordem" {
+    provide { Memoria } {
+        // O SPI rejeita antes de reservarmos, e a resposta à nossa resposta atrasada cancela.
+        let x = chegada("E22222222202612291200bbbbbbbbbbb", "1", 50)
+        concluir([rejeitada(x.id, "AB03")])?
+        receber([x.clone()])?
+        concluir([rejeitada(x.id, "AB03")])?
+        assert core.ports.Ledger.saldo(1)? == .Some(core.ports.Saldo { disponivel: 0, a_debitar: 0, a_creditar: 0 })
+
+        // Queda logo depois de reservar, com a rejeição já gravada: a reentrega cancela.
+        let y = chegada("E22222222202612291200ccccccccccc", "1", 50)
+        let _ = core.ports.Transacoes.registrar([core.domain.Transacao { conta: 1, ..y.clone() }])?
+        concluir([rejeitada(y.id, "AB03")])?
+        let _ = core.ports.Ledger.reservar([core.ports.Lancamento { id: y.id.clone(), debito: core.ports.CONTA_PI, credito: 1, valor: 50 }])?
+        receber([y.clone()])?
+        assert core.ports.Ledger.saldo(1)? == .Some(core.ports.Saldo { disponivel: 0, a_debitar: 0, a_creditar: 0 })
+    }
+}

@@ -1,0 +1,62 @@
+/// Conciliação: banco, ledger do PSP e Conta PI no SPI precisam contar a mesma história.
+namespace core.conciliacao
+
+/// Saldo que a soma das transações liquidadas prevê para uma conta.
+@derive(Copy, Eq, Show)
+pub struct Esperado { pub conta: u64, pub saldo: i64 }
+
+/// Saldo efetivado e total ainda reservado, de entrada ou de saída.
+@derive(Copy, Eq, Show)
+pub struct Posicao { pub saldo: i64, pub reservado: u64 }
+
+pub shareable service Livros {
+    fn abertas() -> u64 fails { core.ports.Indisponivel }
+    /// Ids das transações sem desfecho há mais de `segundos`, da mais antiga para a mais nova.
+    fn atrasadas(segundos: u64) -> Vec<str> fails { core.ports.Indisponivel }
+    fn esperados() -> Vec<Esperado> fails { core.ports.Indisponivel }
+    /// Uma posição por conta, na mesma ordem.
+    fn posicoes(contas: [u64]) -> Vec<Option<Posicao>> fails { core.ports.Indisponivel }
+    fn conta_pi() -> Posicao fails { core.ports.Indisponivel }
+}
+
+/// O reservado só conta como erro quando não há transação aberta que o explique.
+@derive(Copy, Eq, Show)
+pub struct Divergencia { pub conta: u64, pub esperado: i64, pub saldo: i64, pub reservado: u64 }
+
+@derive(Eq, Show)
+pub struct Relatorio {
+    pub contas: u64
+    /// Transações sem desfecho. Enquanto houver, diferenças podem ser só atraso.
+    pub abertas: u64
+    /// Contas em que banco e ledger discordam, ou com reserva sem transação aberta.
+    pub divergentes: Vec<Divergencia>
+    /// Conta PI segundo o PSP e segundo o SPI.
+    pub pi_no_psp: i64
+    pub pi_no_spi: i64
+    /// Soma de todas as contas dos clientes.
+    pub clientes: i64
+}
+
+/// Nenhum centavo foi criado, perdido ou ficou preso.
+pub fn Relatorio.fechado(r: Relatorio) -> bool {
+    r.abertas == 0 && r.divergentes.is_empty() && r.pi_no_psp == r.pi_no_spi && r.clientes == r.pi_no_psp
+}
+
+pub fn conciliar() -> Relatorio needs { Livros } fails { core.ports.Indisponivel } {
+    let abertas = Livros.abertas()?
+    let esperados = Livros.esperados()?
+    let posicoes = if esperados.is_empty() { [] } else { Livros.posicoes(esperados.map({ e => e.conta }))? }
+    let divergentes: Vec<Divergencia> = []
+    let clientes: i64 = 0
+    let i: u64 = 0
+    for e in esperados {
+        let p = posicoes[i] ?? Posicao { saldo: 0, reservado: 0 }
+        clientes = clientes + p.saldo
+        if p.saldo != e.saldo || (abertas == 0 && p.reservado > 0) { divergentes.push(Divergencia { conta: e.conta, esperado: e.saldo, saldo: p.saldo, reservado: p.reservado }) }
+        i = i + 1
+    }
+    // No ledger do PSP a Conta PI é a contrapartida dos clientes, com o sinal trocado.
+    let espelho = Livros.posicoes([core.ports.CONTA_PI])?
+    let pi = espelho[0] ?? Posicao { saldo: 0, reservado: 0 }
+    Relatorio { contas: esperados.len(), abertas, divergentes, pi_no_psp: 0 - pi.saldo, pi_no_spi: Livros.conta_pi()?.saldo, clientes }
+}

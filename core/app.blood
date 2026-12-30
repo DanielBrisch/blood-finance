@@ -1,0 +1,278 @@
+/// Casos de uso. Todos podem ser repetidos sem mover dinheiro duas vezes.
+namespace core.app
+
+@derive(Eq, Show)
+pub struct Pedido {
+    pub conta: u64
+    pub valor: u64
+    /// Preencha a chave ou os dados do recebedor.
+    pub chave: str = ""
+    pub recebedor: Option<core.domain.Parte> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Recusa {
+    ContaInvalida
+    ValorInvalido
+    RecebedorInvalido
+    /// A chave de idempotência já foi usada em um pedido diferente.
+    ChaveReutilizada
+    NaoEncontrada
+    Devolucao(core.domain.RecusaDevolucao)
+}
+
+/// Maior valor aceito, para que somas em centavos nunca transbordem.
+pub const VALOR_MAXIMO: u64 = 100_000_000_000_000
+
+/// Registra um Pix de um cliente nosso. O valor só é reservado no processamento.
+pub fn solicitar_pix(ispb: str, p: Pedido, chave_idempotencia: str) -> core.domain.Transacao
+    needs { core.ports.Transacoes, core.ports.Dict, core.ports.Idempotencia, std.sys.Clock, std.sys.Random }
+    fails { Recusa, core.ports.Indisponivel, std.os.Errno } {
+    if p.valor == 0 || p.valor > VALOR_MAXIMO { fail .ValorInvalido }
+    let escopo = "${p.conta}:$chave_idempotencia"
+    if repetida(escopo)? is .Some(t) { return conferir(t.clone(), p) ? }
+    let .Some(origem) = core.ports.Transacoes.conta(p.conta)? else { fail .ContaInvalida }
+    if !origem.ativa { fail .ContaInvalida }
+    let destino = if p.chave.is_empty() { p.recebedor.clone() } else { core.ports.Dict.resolver(p.chave)? }
+    let .Some(recebedor) = destino else { fail .RecebedorInvalido }
+    let agora = std.sys.Clock.wall()
+    let t = core.domain.Transacao {
+        id: iso20022.id_fim_a_fim(ispb, agora, std.sys.Random.bytes(iso20022.SORTEIO)?)
+        direcao: .Saida
+        conta: p.conta
+        valor: p.valor
+        pagador: origem.parte.clone()
+        recebedor: recebedor.clone()
+        chave: p.chave.clone()
+        criada_em: agora
+    }
+    if recebedor.ispb == ispb {
+        let achadas = core.ports.Transacoes.contas([recebedor.clone()])?
+        if !core.domain.recusa_de_credito(achadas[0], recebedor.documento).is_empty() { fail .RecebedorInvalido }
+        t.direcao = .Interna
+        t.contra_conta = achadas[0].clone().map({ move c => c.id }) ?? 0
+        if t.contra_conta == t.conta { fail .RecebedorInvalido }
+    }
+    match core.ports.Transacoes.criar(t, escopo)? {
+        .Repetida(antes) => conferir(antes, p)?,
+        _ => {
+            core.ports.Idempotencia.guardar(escopo, t.id)
+            t
+        }
+    }
+}
+
+priv fn conferir(move t: core.domain.Transacao, p: Pedido) -> core.domain.Transacao fails { Recusa } {
+    let mesmo_destino = if p.recebedor is .Some(r) { p.chave.is_empty() == false || t.recebedor == r } else { true }
+    if t.valor != p.valor || t.chave != p.chave || !mesmo_destino { fail .ChaveReutilizada }
+    t
+}
+
+priv fn repetida(escopo: str) -> Option<core.domain.Transacao>
+    needs { core.ports.Transacoes, core.ports.Idempotencia } fails { core.ports.Indisponivel } {
+    let .Some(id) = core.ports.Idempotencia.lembrar(escopo) else { return .None }
+    let achadas = core.ports.Transacoes.buscar([id])?
+    achadas.get_cloned(0)
+}
+
+/// Registra a devolução, total ou parcial, de um Pix que um cliente nosso recebeu.
+pub fn solicitar_devolucao(ispb: str, id_original: str, valor: u64, chave_idempotencia: str) -> core.domain.Transacao
+    needs { core.ports.Transacoes, core.ports.Idempotencia, std.sys.Clock, std.sys.Random }
+    fails { Recusa, core.ports.Indisponivel, std.os.Errno } {
+    let escopo = "$id_original:$chave_idempotencia"
+    if repetida(escopo)? is .Some(t) {
+        if t.valor != valor { fail .ChaveReutilizada }
+        return t.clone()
+    }
+    let achadas = core.ports.Transacoes.buscar([id_original.clone()])?
+    let .Some(original) = achadas.get_cloned(0) else { fail .NaoEncontrada }
+    if original.direcao == .Saida { fail .NaoEncontrada }
+    let agora = std.sys.Clock.wall()
+    try { core.domain.validar_devolucao(original, valor, agora)? } catch {
+        // A mesma chave pode ter criado a devolução que consumiu o saldo; `criar` decide.
+        core.domain.RecusaDevolucao.ExcedeOriginal if valor <= original.valor => {}
+        e => fail .Devolucao(e)
+    }
+    let interna = original.direcao == .Interna
+    let t = core.domain.Transacao {
+        id: iso20022.id_devolucao(ispb, agora, std.sys.Random.bytes(iso20022.SORTEIO)?)
+        id_original: id_original.clone()
+        tipo: .Devolucao
+        direcao: if interna { .Interna } else { .Saida }
+        conta: if interna { original.contra_conta } else { original.conta }
+        contra_conta: if interna { original.conta } else { 0 }
+        valor
+        pagador: original.recebedor.clone()
+        recebedor: original.pagador.clone()
+        criada_em: agora
+    }
+    match core.ports.Transacoes.criar(t, escopo)? {
+        .Repetida(antes) => {
+            if antes.valor != valor { fail .ChaveReutilizada }
+            antes
+        }
+        .ExcedeOriginal => fail .Devolucao(.ExcedeOriginal),
+        .Nova => {
+            core.ports.Idempotencia.guardar(escopo, t.id)
+            t
+        }
+    }
+}
+
+/// Reserva o valor das saídas e envia ao SPI. Transações internas liquidam aqui mesmo.
+pub fn processar_saidas(ids: [str]) needs { core.ports.Transacoes, core.ports.Ledger, core.ports.Spi } fails { core.ports.Indisponivel } {
+    let internas: Vec<core.domain.Transacao> = []
+    let externas: Vec<core.domain.Transacao> = []
+    for t in move core.ports.Transacoes.buscar(ids)? {
+        if t.estado.final() { continue }
+        match t.direcao {
+            .Interna => internas.push(t),
+            .Saida => externas.push(t),
+            .Entrada => {}
+        }
+    }
+    let mudancas: Vec<core.ports.Mudanca> = []
+    let envios: Vec<core.ports.Envio> = []
+    if !internas.is_empty() {
+        let rs = core.ports.Ledger.transferir(internas.map({ t => lancamento(t, t.contra_conta) }))?
+        let i: u64 = 0
+        for t in internas {
+            mudancas.push(decidir(t.id, rs[i], .Liquidada))
+            i = i + 1
+        }
+    }
+    if !externas.is_empty() {
+        let rs = core.ports.Ledger.reservar(externas.map({ t => lancamento(t, core.ports.CONTA_PI) }))?
+        let i: u64 = 0
+        for t in move externas {
+            mudancas.push(decidir(t.id, rs[i], .Pendente))
+            if rs[i] == .Feita { envios.push(.Transacao(t)) }
+            i = i + 1
+        }
+    }
+    // O estado vem antes do envio: a resposta do SPI não pode chegar a uma transação ainda `Criada`.
+    if !mudancas.is_empty() { core.ports.Transacoes.avancar(mudancas)? }
+    if !envios.is_empty() { core.ports.Spi.enviar(envios)? }
+}
+
+priv fn lancamento(t: core.domain.Transacao, credito: u64) -> core.ports.Lancamento {
+    core.ports.Lancamento { id: t.id.clone(), debito: t.conta, credito, valor: t.valor }
+}
+
+priv fn decidir(id: str, r: core.ports.Reserva, feita: core.domain.Estado) -> core.ports.Mudanca {
+    match r {
+        .Feita => core.ports.Mudanca { id: id.clone(), estado: feita },
+        .SemSaldo => core.ports.Mudanca { id: id.clone(), estado: .Rejeitada, motivo: core.domain.SEM_SALDO.clone() },
+        .Recusada => core.ports.Mudanca { id: id.clone(), estado: .Rejeitada, motivo: core.domain.ERRO_GENERICO.clone() },
+    }
+}
+
+/// Trata ordens e devoluções que chegam do SPI: valida, credita de forma provisória e responde.
+/// O cliente só recebe o dinheiro quando o SPI confirmar.
+pub fn receber(xs: [core.domain.Transacao])
+    needs { core.ports.Transacoes, core.ports.Ledger, core.ports.Spi } fails { core.ports.Indisponivel } {
+    if xs.is_empty() { return }
+    let avaliadas = avaliar(xs)?
+    let gravadas = core.ports.Transacoes.registrar(avaliadas)?
+    // O SPI pode ter rejeitado enquanto uma tentativa anterior reservava o valor.
+    let presas: Vec<core.ports.Desfecho> = []
+    for t in gravadas {
+        let nossa = avaliadas.find_index({ a => a.id == t.id && a.estado == .Rejeitada }).is_some()
+        if t.estado == .Rejeitada && !nossa { presas.push(core.ports.Desfecho { id: t.id.clone(), efetivar: false }) }
+    }
+    if !presas.is_empty() { let _ = core.ports.Ledger.concluir(presas)? }
+    let aceitas: Vec<core.domain.Transacao> = gravadas.filter({ t => t.estado != .Rejeitada })
+    let reservas = if aceitas.is_empty() { [] } else {
+        core.ports.Ledger.reservar(aceitas.map({ t =>
+            core.ports.Lancamento { id: t.id.clone(), debito: core.ports.CONTA_PI, credito: t.conta, valor: t.valor }
+        }))?
+    }
+    let mudancas: Vec<core.ports.Mudanca> = []
+    let envios: Vec<core.ports.Envio> = []
+    let i: u64 = 0
+    for t in gravadas {
+        let motivo = t.motivo.clone()
+        if t.estado != .Rejeitada {
+            if reservas[i] != .Feita { motivo = core.domain.ERRO_GENERICO.clone() }
+            if t.estado == .Criada {
+                let estado = if motivo.is_empty() { core.domain.Estado.Pendente } else { core.domain.Estado.Rejeitada }
+                mudancas.push(core.ports.Mudanca { id: t.id.clone(), estado, motivo: motivo.clone() })
+            }
+            i = i + 1
+        }
+        envios.push(.Resposta(core.ports.Resposta { id: t.id.clone(), id_original: t.id_original.clone(), motivo }))
+    }
+    if !mudancas.is_empty() { core.ports.Transacoes.avancar(mudancas)? }
+    core.ports.Spi.enviar(envios)?
+}
+
+/// Marca como rejeitado o que não pode ser creditado.
+priv fn avaliar(xs: [core.domain.Transacao]) -> Vec<core.domain.Transacao>
+    needs { core.ports.Transacoes } fails { core.ports.Indisponivel } {
+    let partes: Vec<core.domain.Parte> = []
+    let originais: Vec<str> = []
+    for t in xs {
+        if t.tipo == .Pix { partes.push(t.recebedor.clone()) } else { originais.push(t.id_original.clone()) }
+    }
+    let contas = if partes.is_empty() { [] } else { core.ports.Transacoes.contas(partes)? }
+    let pagas = if originais.is_empty() { [] } else { core.ports.Transacoes.buscar(originais)? }
+    let i: u64 = 0
+    let out: Vec<core.domain.Transacao> = []
+    for x in xs {
+        let t = x.clone()
+        if t.tipo == .Pix {
+            t.motivo = core.domain.recusa_de_credito(contas[i], t.recebedor.documento)
+            t.conta = contas[i].clone().map({ move c => c.id }) ?? 0
+            i = i + 1
+        } else if pagas.find_index({ p => p.id == t.id_original && p.direcao == .Saida && p.estado == .Liquidada }) is .Some(j) {
+            // O limite de valor é conferido por `registrar`, junto com a gravação.
+            t.conta = pagas[j].conta
+            t.recebedor = pagas[j].pagador.clone()
+            t.pagador = pagas[j].recebedor.clone()
+        } else {
+            t.motivo = core.domain.ERRO_GENERICO.clone()
+        }
+        if !t.motivo.is_empty() { t.estado = .Rejeitada }
+        out.push(t)
+    }
+    out
+}
+
+/// Aplica o desfecho que o SPI informou: efetiva ou cancela a reserva.
+pub fn concluir(xs: [core.ports.Mudanca]) needs { core.ports.Transacoes, core.ports.Ledger } fails { core.ports.Indisponivel } {
+    let finais: Vec<core.ports.Mudanca> = []
+    for x in xs {
+        if x.estado.final() { finais.push(x.clone()) }
+    }
+    if finais.is_empty() { return }
+    let efeitos = core.ports.Ledger.concluir(finais.map({ x =>
+        core.ports.Desfecho { id: x.id.clone(), efetivar: x.estado == .Liquidada }
+    }))?
+    let mudancas: Vec<core.ports.Mudanca> = []
+    let i: u64 = 0
+    for x in finais {
+        // O SPI também rejeita o que nunca reservamos. Uma contradição fica para a conciliação.
+        if efeitos[i] == .Aplicado || (efeitos[i] == .SemReserva && x.estado == .Rejeitada) { mudancas.push(x.clone()) }
+        i = i + 1
+    }
+    if !mudancas.is_empty() { core.ports.Transacoes.avancar(mudancas)? }
+}
+
+/// Reenvia operações cujo desfecho não chegou. O SPI repete a resposta que já deu. Devolve os ids
+/// que ainda estavam sem desfecho.
+/// Nunca cancela a reserva: sem resposta, o pagamento pode ter sido liquidado.
+pub fn reenviar(ids: [str]) -> Vec<str>
+    needs { core.ports.Transacoes, core.ports.Spi, core.ports.Ledger } fails { core.ports.Indisponivel } {
+    let entradas: Vec<core.domain.Transacao> = []
+    let saidas: Vec<str> = []
+    let abertas: Vec<str> = []
+    for t in move core.ports.Transacoes.buscar(ids)? {
+        if t.estado.final() { continue }
+        abertas.push(t.id.clone())
+        if t.direcao == .Entrada { entradas.push(t) } else { saidas.push(t.id.clone()) }
+    }
+    // `receber` refaz a reserva antes de responder: aceitar sem ela deixaria o cliente sem o dinheiro.
+    receber(entradas)?
+    if !saidas.is_empty() { processar_saidas(saidas)? }
+    abertas
+}

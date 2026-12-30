@@ -1,0 +1,120 @@
+namespace iso20022
+
+/// Campos da transação que está sendo lida.
+priv struct Campos {
+    id: str = ""
+    id_original: str = ""
+    valor: u64 = 0
+    aceita_em: str = ""
+    chave: str = ""
+    motivo: str = ""
+    codigo: str = ""
+    pagador: Parte = Parte { ispb: "", agencia: "", conta: "", documento: "" }
+    recebedor: Parte = Parte { ispb: "", agencia: "", conta: "", documento: "" }
+}
+
+pub fn ler(bytes: [u8]) -> Mensagem fails { Invalida } {
+    let s = xml.Scanner.new()
+    s.push(bytes)
+    s.finish()
+    let caminho: Vec<str> = []
+    let texto = ""
+    let tipo = ""
+    let cab = Cabecalho { de: "", para: "", id: "", criada_em: std.time.Timestamp { ns: 0 } }
+    let campos = Campos {}
+    let ordens: Vec<Ordem> = []
+    let devolucoes: Vec<Devolucao> = []
+    let situacoes: Vec<Situacao> = []
+    while true {
+        let passo = s.next() ?? fail Invalida { motivo: "XML malformado" }
+        let .Token { token } = passo else { break }
+        match token.kind {
+            .StartTag => {
+                caminho.push(std.bytes.to_str(token.local(s.buffer())) ?? "")
+                texto = ""
+            }
+            .Text => { texto = xml.decode(token.content(s.buffer())).trim() }
+            .EndTag => {
+                let folha = caminho.pop() ?? fail Invalida { motivo: "XML malformado" }
+                match folha {
+                    "MsgDefIdr" => { tipo = texto.clone() }
+                    "BizMsgIdr" => { cab.id = texto.clone() }
+                    "CreDt" => { cab.criada_em = data(texto)? }
+                    "Id" if caminho.contains("Fr") => { cab.de = texto.clone() }
+                    "Id" if caminho.contains("To") => { cab.para = texto.clone() }
+                    "CdtTrfTxInf" => { ordens.push(fechar_ordem(std.mem.replace(mut campos, Campos {}))?) }
+                    "TxInf" => { devolucoes.push(fechar_devolucao(std.mem.replace(mut campos, Campos {}))?) }
+                    "TxInfAndSts" => { situacoes.push(fechar_situacao(std.mem.replace(mut campos, Campos {}))?) }
+                    _ => campo(mut campos, caminho, folha, texto)?,
+                }
+                texto = ""
+            }
+            _ => {}
+        }
+    }
+    if !caminho.is_empty() { fail Invalida { motivo: "XML incompleto" } }
+    let corpo = if tipo.starts_with("pacs.008.") { Corpo.Ordens(move ordens) }
+        else if tipo.starts_with("pacs.004.") { Corpo.Devolucoes(move devolucoes) }
+        else if tipo.starts_with("pacs.002.") { Corpo.Situacoes(move situacoes) }
+        else { fail Invalida { motivo: "mensagem não suportada: $tipo" } }
+    let m = Mensagem { cabecalho: move cab, corpo: move corpo }
+    if m.operacoes() == 0 { fail Invalida { motivo: "mensagem sem transações" } }
+    m
+}
+
+priv fn campo(mut c: Campos, caminho: Vec<str>, folha: str, texto: str) fails { Invalida } {
+    // `<Id>` aparece dentro de `<Id>`: o fechamento do externo chega sem texto.
+    if texto.is_empty() { return }
+    match folha {
+        "EndToEndId" | "RtrId" | "OrgnlInstrId" => { c.id = texto.clone() }
+        "OrgnlEndToEndId" => { c.id_original = texto.clone() }
+        "IntrBkSttlmAmt" | "RtrdIntrBkSttlmAmt" => { c.valor = ler_valor(texto)? }
+        "AccptncDtTm" => { c.aceita_em = texto.clone() }
+        "TxSts" => { c.codigo = texto.clone() }
+        "Cd" if caminho.contains("Rsn") => { c.motivo = texto.clone() }
+        "Id" if caminho.contains("Prxy") => { c.chave = texto.clone() }
+        "Nm" if caminho.contains("Dbtr") => { c.pagador.nome = texto.clone() }
+        "Id" if caminho.contains("Dbtr") => { c.pagador.documento = texto.clone() }
+        "Id" if caminho.contains("DbtrAcct") => { c.pagador.conta = texto.clone() }
+        "Issr" if caminho.contains("DbtrAcct") => { c.pagador.agencia = texto.clone() }
+        "MmbId" if caminho.contains("DbtrAgt") => { c.pagador.ispb = texto.clone() }
+        "Id" if caminho.contains("Cdtr") => { c.recebedor.documento = texto.clone() }
+        "Id" if caminho.contains("CdtrAcct") => { c.recebedor.conta = texto.clone() }
+        "Issr" if caminho.contains("CdtrAcct") => { c.recebedor.agencia = texto.clone() }
+        "MmbId" if caminho.contains("CdtrAgt") => { c.recebedor.ispb = texto.clone() }
+        _ => {}
+    }
+}
+
+priv fn data(s: str) -> std.time.Timestamp fails { Invalida } {
+    std.time.parse_rfc3339(s) ?? fail Invalida { motivo: "data" }
+}
+
+priv fn fechar_ordem(move c: Campos) -> Ordem fails { Invalida } {
+    if !id_valido(c.id, 69) { fail Invalida { motivo: "EndToEndId" } }
+    if c.pagador.ispb.is_empty() || c.recebedor.ispb.is_empty() || c.recebedor.conta.is_empty() { fail Invalida { motivo: "partes da ordem" } }
+    let aceita_em = data(c.aceita_em)?
+    let Campos { id, valor, chave, pagador, recebedor, .. } = move c
+    Ordem { id, valor, aceita_em, pagador, recebedor, chave }
+}
+
+priv fn fechar_devolucao(move c: Campos) -> Devolucao fails { Invalida } {
+    if !id_valido(c.id, 68) || !id_valido(c.id_original, 69) { fail Invalida { motivo: "RtrId" } }
+    let Campos { id, id_original, valor, motivo, pagador, recebedor, .. } = move c
+    Devolucao { id, id_original, valor, ispb_devolvedor: pagador.ispb.clone(), ispb_recebedor: recebedor.ispb.clone(), motivo }
+}
+
+priv fn fechar_situacao(move c: Campos) -> Situacao fails { Invalida } {
+    let codigo = match c.codigo {
+        "ACSP" => Codigo.ACSP,
+        "ACCC" => Codigo.ACCC,
+        "ACSC" => Codigo.ACSC,
+        "RJCT" => Codigo.RJCT,
+        _ => fail Invalida { motivo: "TxSts" },
+    }
+    if !id_valido(c.id_original, 69) { fail Invalida { motivo: "OrgnlEndToEndId" } }
+    let Campos { id, id_original, motivo, .. } = move c
+    if id.is_empty() || id == id_original { return Situacao { id: id_original, codigo, motivo } }
+    if !id_valido(id, 68) { fail Invalida { motivo: "OrgnlInstrId" } }
+    Situacao { id, id_original, codigo, motivo }
+}

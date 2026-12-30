@@ -1,0 +1,175 @@
+/// ICOM sobre HTTP e liquidação nas Contas PI.
+namespace spi_sim
+
+priv const ENVIAR: u32 = 1
+priv const INICIAR: u32 = 2
+priv const PUXAR: u32 = 3
+priv const FECHAR: u32 = 4
+priv const CONTA_PI: u32 = 5
+priv const MAX_CORPO: u64 = 4_194_304
+/// Espera de uma leitura sem mensagens.
+priv const ESPERA_MS: u64 = 1_000
+priv const PASSO: std.time.Duration = std.time.Duration { ns: 2_000_000 }
+
+pub layer spi_sim.Rotas: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/api/v1/in/{ispb}/msgs", ENVIAR, .Worker { max_bytes: .Some(MAX_CORPO) })?
+        b.add_with_plan(.Get, "/api/v1/out/{ispb}/stream/start", INICIAR, .Worker {})?
+        b.add_with_plan(.Get, "/api/v1/out/{ispb}/stream/{token}", PUXAR, .Worker {})?
+        b.add_with_plan(.Delete, "/api/v1/out/{ispb}/stream/{token}", FECHAR, .Worker {})?
+        b.add_with_plan(.Get, "/sim/contas-pi/{ispb}", CONTA_PI, .Worker {})?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.unmatched_response(req) ?? http.Response.status(404)) }
+}
+
+pub layer spi_sim.Tratador(estado: std.sync.Shared<std.sync.Mutex<Estado>>, tb: tigerbeetle.Client): http.WorkerHandler needs { tigerbeetle.Native, std.sys.Clock, std.sys.Random } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let ispb = req.param(0) ?? ""
+        let token = req.param(1) ?? ""
+        .Reply(match meta.route_id {
+            ENVIAR => receber(estado, tb, ispb, req) ?? problema(503, "Contas PI indisponíveis"),
+            INICIAR => ler(estado, ispb, estado.with_mutex({ mut e => e.abrir(ispb, agora_ms()) })) ?? problema(503, "Indisponível"),
+            PUXAR => ler(estado, ispb, token) ?? problema(503, "Indisponível"),
+            FECHAR => http.Response.status(if estado.with_mutex({ mut e => e.fechar(token) }) { 200 } else { 410 }),
+            _ => conta_pi(tb, ispb) ?? problema(404, "Conta PI"),
+        })
+    }
+}
+
+@derive(std.Json)
+struct Problema { title: str, status: u64 }
+
+@derive(std.Json)
+struct ContaPi { saldo: i64, a_debitar: u64 }
+
+priv fn problema(status: u16, titulo: str) -> http.Response { http.Response.json(status, Problema { title: titulo.clone(), status: status.to_u64() }) }
+
+pub fn agora_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn conta_pi(tb: tigerbeetle.Client, ispb: str) -> http.Response needs { tigerbeetle.Native } fails { tigerbeetle.Error, std.NotFound } {
+    let a = tb.lookup_accounts([adapters.ledger.id_conta_pi(ispb)])?.get(0)?
+    http.Response.json(200, ContaPi { saldo: a.credits_posted.lo.to_i64() - a.debits_posted.lo.to_i64(), a_debitar: a.debits_pending.lo })
+}
+
+priv fn receber(estado: std.sync.Shared<std.sync.Mutex<Estado>>, tb: tigerbeetle.Client, ispb: str, req: http.Request) -> http.Response
+    needs { tigerbeetle.Native, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let itens = icom.separar(req.header("Content-Type") ?? "", "", req.body_bytes()) ?? return problema(400, "Mensagem malformada")
+    let mensagens: Vec<iso20022.Mensagem> = []
+    let fichas: f64 = 0.0
+    for x in itens {
+        let m = iso20022.ler(x.corpo) ?? return problema(400, "XML inválido")
+        if m.cabecalho.de != ispb { return problema(403, "ISPB do remetente") }
+        fichas = fichas + custo(m)
+        mensagens.push(m)
+    }
+    let agora = agora_ms()
+    if estado.with_mutex({ mut e => e.gastar(ispb, fichas, agora) }) is .Some(s) {
+        return problema(429, "Limite de envio").with_header("Retry-After", "$s")
+    }
+    let reservar: Vec<Operacao> = []
+    let encerrar: Vec<Desfecho> = []
+    estado.with_mutex({ mut e => for m in mensagens { e.aceitar(ispb, m, agora, mut reservar, mut encerrar) } })
+    if !reservar.is_empty() {
+        let rs = lancar(tb, reservar.map({ x =>
+            tigerbeetle.Transfer {
+                id: adapters.ledger.id_da_transferencia("spi-reserva", x.id)
+                debit_account_id: adapters.ledger.id_conta_pi(x.pagador), credit_account_id: adapters.ledger.id_conta_pi(x.recebedor)
+                amount: tigerbeetle.U128 { lo: x.valor }, ledger: adapters.ledger.LIVRO_SPI, code: 1, flags: tigerbeetle.PENDING
+            }
+        }))
+        estado.with_mutex({ mut e =>
+            let i: u64 = 0
+            for x in reservar {
+                e.reservada(x.id, rs[i] == tigerbeetle.CREATED, agora, mut encerrar)
+                i = i + 1
+            }
+        })
+    }
+    encerrar_todas(estado, tb, encerrar)
+    let ids: Vec<str> = []
+    for _ in itens { ids.push(std.enc.hex_str(std.sys.Random.bytes(16)?)) }
+    http.Response.status(201).with_header("PI-ResourceId", std.text.join(ids, ","))
+}
+
+/// Insiste até a TigerBeetle responder: uma operação aceita não pode ficar pela metade.
+priv fn lancar(tb: tigerbeetle.Client, xs: [tigerbeetle.Transfer]) -> Vec<u32> needs { tigerbeetle.Native, std.sys.Clock } {
+    let r = try adapters.ledger.enviar(tb, xs)
+    while r is .Err(_) {
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+        r = try adapters.ledger.enviar(tb, xs)
+    }
+    r.ok() ?? []
+}
+
+/// Efetiva ou cancela nas Contas PI e só então avisa os PSPs. O ledger tem a palavra final.
+pub fn encerrar_todas(estado: std.sync.Shared<std.sync.Mutex<Estado>>, tb: tigerbeetle.Client, xs: [Desfecho]) needs { tigerbeetle.Native, std.sys.Clock, std.sys.Random } {
+    if xs.is_empty() { return }
+    let pedidos = xs.to_vec().map({ x => core.ports.Desfecho { id: x.id.clone(), efetivar: x.efetivar } })
+    let r = try adapters.ledger.concluir(tb, "spi-reserva", pedidos)
+    while r is .Err(_) {
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+        r = try adapters.ledger.concluir(tb, "spi-reserva", pedidos)
+    }
+    let efeitos = r.ok() ?? []
+    estado.with_mutex({ mut e =>
+        let i: u64 = 0
+        for x in xs {
+            e.finalizar(x.id, x.efetivar != (efeitos[i] == .Contradito), x.motivo)
+            i = i + 1
+        }
+    })
+}
+
+/// Long polling: espera um pouco por mensagens antes de responder 204.
+priv fn ler(estado: std.sync.Shared<std.sync.Mutex<Estado>>, ispb: str, token: str) -> http.Response needs { std.sys.Clock, std.sys.Random } fails { core.ports.Indisponivel } {
+    let limite = agora_ms() + ESPERA_MS
+    let r = tentar(estado, ispb, token)?
+    while r.is_none() && agora_ms() < limite {
+        std.sys.Clock.sleep(PASSO)
+        r = tentar(estado, ispb, token)?
+    }
+    r ?? http.Response.status(204).with_header("PI-Pull-Next", "/api/v1/out/$ispb/stream/$token")
+}
+
+priv fn tentar(estado: std.sync.Shared<std.sync.Mutex<Estado>>, ispb: str, token: str) -> Option<http.Response> needs { std.sys.Clock, std.sys.Random } fails { core.ports.Indisponivel } {
+    let agora = agora_ms()
+    match estado.with_mutex({ mut e => e.puxar(ispb, token, agora) }) {
+        .Encerrada => .Some(http.Response.status(410)),
+        .Pronta { proximo, itens } => .Some(entrega(ispb, proximo, itens)),
+        .Vazia => .None,
+        .Nova(avisos) => {
+            let itens = montar(ispb, avisos)?
+            .Some(entrega(ispb, estado.with_mutex({ mut e => e.entregar(token, itens, agora) }), itens))
+        }
+    }
+}
+
+priv fn entrega(ispb: str, proximo: str, itens: [icom.Item]) -> http.Response {
+    let r = http.Response.bytes(200, icom.juntar(itens))
+    r.with_header("Content-Type", icom.MULTIPART).with_header("PI-Pull-Next", "/api/v1/out/$ispb/stream/$proximo")
+}
+
+/// Agrupa avisos do mesmo tipo em mensagens de até 10 operações, mantendo a ordem entre elas.
+priv fn montar(ispb: str, avisos: [Aviso]) -> Vec<icom.Item> needs { std.sys.Clock, std.sys.Random } fails { core.ports.Indisponivel } {
+    let ordens: Vec<iso20022.Ordem> = []
+    let devolucoes: Vec<iso20022.Devolucao> = []
+    let situacoes: Vec<iso20022.Situacao> = []
+    for a in avisos {
+        match a {
+            .Ordem(x) => ordens.push(x.clone()),
+            .Devolucao(x) => devolucoes.push(x.clone()),
+            .Situacao(x) => situacoes.push(x.clone()),
+        }
+    }
+    let corpos: Vec<iso20022.Corpo> = []
+    for xs in move adapters.spi.fatias(ordens, iso20022.MAX_TRANSACOES) { corpos.push(.Ordens(xs)) }
+    for xs in move adapters.spi.fatias(devolucoes, iso20022.MAX_TRANSACOES) { corpos.push(.Devolucoes(xs)) }
+    for xs in move adapters.spi.fatias(situacoes, iso20022.MAX_TRANSACOES) { corpos.push(.Situacoes(xs)) }
+    let out: Vec<icom.Item> = []
+    for c in move corpos {
+        let x = adapters.spi.item(iso20022.ISPB_SPI, ispb, c)?
+        x.resource_id = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail core.ports.Indisponivel { recurso: "sorteio" })
+        out.push(x)
+    }
+    out
+}

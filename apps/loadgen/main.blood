@@ -1,0 +1,59 @@
+/// Uso: loadgen preparar [contas] | carga <saida|entrada|interna|misto> [segundos] [tarefas] [Pix por segundo] | conferir [segundos] | esvaziar-filas
+namespace loadgen
+
+priv const MEDIR: str = "WITH t AS (SELECT direcao, estado, extract(epoch FROM recebida_em) AS a, extract(epoch FROM final_em) AS b FROM transacoes WHERE recebida_em >= to_timestamp($1::float8)), r AS (SELECT CASE direcao WHEN 0 THEN 'saida' WHEN 1 THEN 'entrada' ELSE 'interna' END AS tipo, count(*) FILTER (WHERE estado = 2) AS liquidadas, count(*) FILTER (WHERE estado = 3) AS rejeitadas, count(*) FILTER (WHERE estado < 2) AS abertas, round(count(*) FILTER (WHERE estado = 2) / nullif(max(b) - min(a), 0)::numeric) AS pix_por_segundo, round(1000 * percentile_cont(0.5) WITHIN GROUP (ORDER BY b - a)) AS p50_ms, round(1000 * percentile_cont(0.95) WITHIN GROUP (ORDER BY b - a)) AS p95_ms, round(1000 * percentile_cont(0.99) WITHIN GROUP (ORDER BY b - a)) AS p99_ms FROM t GROUP BY direcao), g AS (SELECT count(*) FILTER (WHERE estado = 2) AS liquidadas, round(count(*) FILTER (WHERE estado = 2) / nullif(max(b) - min(a), 0)::numeric) AS pix_por_segundo FROM t) SELECT coalesce((SELECT string_agg(row_to_json(r)::text, E'\\n' ORDER BY tipo) FROM r), '') || E'\\ntotal ' || (SELECT row_to_json(g)::text FROM g)"
+
+pub fn main() fails { pg.Error, tigerbeetle.Error, core.ports.Indisponivel, std.sys.IoError } {
+    provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.cliente_local()) } {
+        let args = std.os.args()
+        let c = adapters.Config.do_ambiente()
+        let outros = adapters.texto("SPI_OUTROS_PSPS", "22222222,33333333").split(",")
+        if argumento(args, 0) == "esvaziar-filas" {
+            adapters.fila.esvaziar(c.rabbitmq_url) ?? std.sys.Stdio.eprintln("RabbitMQ não respondeu")
+            return
+        }
+        let banco = adapters.postgres.Pool.abrir(c.postgres_url, 1)?
+        defer banco.fechar()
+        let tb = tigerbeetle.Client.open(0, c.tigerbeetle)?
+        defer tb.close()
+        match argumento(args, 0) {
+            "preparar" => {
+                preparar(banco, tb, c.ispb, outros, numero(args, 1, 1_000))?
+                std.sys.Stdio.write_out("contas prontas\n")?
+            }
+            "carga" => {
+                let contas = std.num.parse_u64(banco.texto("SELECT count(*) FROM contas WHERE aporte > 0", [])?) ?? 0
+                let inicio = banco.texto("SELECT extract(epoch FROM clock_timestamp())", [])?
+                let p = Plano {
+                    tipo: match argumento(args, 1) { "saida" => .Saida, "entrada" => .Entrada, "interna" => .Interna, _ => .Misto }
+                    segundos: numero(args, 2, 20), tarefas: numero(args, 3, 64), taxa: numero(args, 4, 0), contas
+                    ispb: c.ispb.clone(), outro: outros[0].clone(), api_url: "http://127.0.0.1:${c.api_porta}", spi_url: c.spi_url.clone()
+                }
+                let r = gerar(p)
+                let sobram = esperar(banco, 30)?
+                std.sys.Stdio.write_out("enviadas ${r.aceitas}, recusadas ${r.recusadas}, ainda abertas $sobram\n${banco.texto(MEDIR, [pg.Param.text(inicio)])?}\n")?
+            }
+            _ => {
+                let _ = esperar(banco, numero(args, 1, 10))?
+                provide { adapters.livros.Reais(banco, tb, c.spi_url, c.ispb) } {
+                    let r = core.conciliacao.conciliar()?
+                    std.sys.Stdio.write_out("${if r.fechado() { "FECHADO" } else { "DIVERGENTE" }} $r\n")?
+                }
+            }
+        }
+    }
+}
+
+priv fn argumento(args: [str], i: u64) -> str { if i < args.len { args[i].clone() } else { "" } }
+
+priv fn numero(args: [str], i: u64, padrao: u64) -> u64 { std.num.parse_u64(argumento(args, i)) ?? padrao }
+
+/// Espera as transações abertas terminarem. Devolve quantas sobraram.
+priv fn esperar(banco: adapters.postgres.Pool, segundos: u64) -> str needs { adapters.postgres.Io } fails { core.ports.Indisponivel } {
+    for _ in 0..segundos * 5 {
+        let n = banco.texto("SELECT count(*) FROM transacoes WHERE estado < 2", [])?
+        if n == "0" { return n }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+    }
+    banco.texto("SELECT count(*) FROM transacoes WHERE estado < 2", [])?
+}

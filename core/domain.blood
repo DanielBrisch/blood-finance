@@ -1,0 +1,98 @@
+namespace core.domain
+
+@derive(Copy, Eq, Show)
+pub enum Tipo { Pix, Devolucao }
+
+@derive(Copy, Eq, Show)
+pub enum Direcao {
+    /// Sai de um cliente nosso para outro PSP.
+    Saida
+    /// Chega de outro PSP para um cliente nosso.
+    Entrada
+    /// Entre clientes nossos. O SPI rejeita esse caso (`AG12`), então liquida só no ledger.
+    Interna
+}
+
+/// Só avança: `Criada` → `Pendente` → `Liquidada` ou `Rejeitada`.
+@derive(Copy, Eq, Show)
+pub enum Estado {
+    Criada
+    /// Valor reservado no ledger, à espera do desfecho no SPI.
+    Pendente
+    Liquidada
+    Rejeitada
+}
+
+pub fn Estado.final(e: Estado) -> bool { e == .Liquidada || e == .Rejeitada }
+
+@derive(Eq, Show)
+pub struct Parte {
+    pub ispb: str
+    pub agencia: str
+    pub conta: str
+    pub documento: str
+    pub nome: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Conta { pub id: u64, pub parte: Parte, pub ativa: bool = true }
+
+/// Um Pix ou a devolução de um Pix.
+@derive(Eq, Show)
+pub struct Transacao {
+    /// IdFimAFim (`E…`) ou IdDevolucao (`D…`).
+    pub id: str
+    /// Pix devolvido; vazio quando a transação é o próprio Pix.
+    pub id_original: str = ""
+    pub tipo: Tipo = .Pix
+    pub direcao: Direcao
+    /// Conta do nosso cliente: quem paga na saída, quem recebe na entrada.
+    pub conta: u64
+    /// Conta de destino em uma transação interna.
+    pub contra_conta: u64 = 0
+    /// Em centavos.
+    pub valor: u64
+    pub pagador: Parte
+    pub recebedor: Parte
+    pub chave: str = ""
+    pub estado: Estado = .Criada
+    /// Código do catálogo do SPI ou motivo interno.
+    pub motivo: str = ""
+    pub criada_em: std.time.Timestamp
+    /// Quanto deste Pix já foi devolvido ou está em devolução.
+    pub devolvido: u64 = 0
+}
+
+/// Motivo interno, que nunca trafega no SPI: o `AM04` do catálogo trata do saldo da Conta PI.
+pub const SEM_SALDO: str = "SEM_SALDO"
+
+pub const CONTA_INEXISTENTE: str = "AC03"
+pub const CONTA_ENCERRADA: str = "AC07"
+pub const DOCUMENTO_DIVERGENTE: str = "BE01"
+pub const VALOR_EXCEDE_ORIGINAL: str = "AM09"
+pub const ERRO_GENERICO: str = "ED05"
+
+/// Prazo do arranjo Pix para devolver.
+pub const PRAZO_DEVOLUCAO_DIAS: i64 = 90
+
+priv const DIA_NS: i64 = 86_400_000_000_000
+
+/// Valida o recebimento em uma conta nossa. Vazio significa que pode creditar.
+pub fn recusa_de_credito(conta: Option<Conta>, documento: str) -> str {
+    let .Some(c) = conta else { return CONTA_INEXISTENTE.clone() }
+    if !c.ativa { return CONTA_ENCERRADA.clone() }
+    if c.parte.documento != documento { return DOCUMENTO_DIVERGENTE.clone() }
+    ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecusaDevolucao { NaoEhPix, NaoLiquidada, ForaDoPrazo, ValorZero, ExcedeOriginal }
+
+/// Só devolve um Pix liquidado, em até 90 dias e sem passar do valor original.
+pub fn validar_devolucao(original: Transacao, valor: u64, agora: std.time.Timestamp) fails { RecusaDevolucao } {
+    if original.tipo != .Pix { fail .NaoEhPix }
+    if original.estado != .Liquidada { fail .NaoLiquidada }
+    if agora.ns - original.criada_em.ns > PRAZO_DEVOLUCAO_DIAS * DIA_NS { fail .ForaDoPrazo }
+    if valor == 0 { fail .ValorZero }
+    if original.devolvido > original.valor || valor > original.valor - original.devolvido { fail .ExcedeOriginal }
+}

@@ -1,0 +1,7 @@
+/// Domínio, portas e casos de uso. Não conhece banco, fila, HTTP nem XML.
+Package {
+    name: "core"
+    caps: [.Clock, .Random]
+    test_caps: [.Clock, .Random, .Scheduler]
+    deps: [Dep { name: "iso20022" }]
+}

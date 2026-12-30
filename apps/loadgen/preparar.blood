@@ -1,0 +1,46 @@
+namespace loadgen
+
+/// R$ 1 milhão por conta e R$ 1 trilhão na Conta PI de cada outro PSP, tudo fictício.
+pub const APORTE: u64 = 100_000_000
+priv const APORTE_OUTROS: u64 = 100_000_000_000_000
+priv const LOTE: u64 = 1_000
+/// Origem do dinheiro fictício nas Contas PI.
+priv const CAIXA: tigerbeetle.U128 = tigerbeetle.U128 { lo: 1, hi: 2 }
+
+/// Cria contas, chaves e saldos. Pode ser repetido: o que já existe fica como está.
+pub fn preparar(banco: adapters.postgres.Pool, tb: tigerbeetle.Client, ispb: str, outros: [str], contas: u64)
+    needs { adapters.postgres.Io, tigerbeetle.Native } fails { core.ports.Indisponivel, tigerbeetle.Error } {
+    let _ = banco.texto("INSERT INTO contas (id, agencia, conta, documento, nome, aporte) SELECT i, '0001', i::text, lpad(i::text, 11, '0'), 'Cliente ' || i, $2::bigint FROM generate_series(1, $1::bigint) i ON CONFLICT DO NOTHING", [pg.Param.text("$contas"), pg.Param.text("$APORTE")])?
+    let _ = banco.texto("INSERT INTO chaves SELECT 'cliente-' || i, $2, '0001', i::text, lpad(i::text, 11, '0'), 'Cliente ' || i FROM generate_series(1, $1::bigint) i ON CONFLICT DO NOTHING", [pg.Param.text("$contas"), pg.Param.text(ispb)])?
+    let _ = banco.texto("INSERT INTO chaves SELECT 'externo-' || i, $2, '0001', i::text, lpad(i::text, 11, '0'), 'Externo ' || i FROM generate_series(1, $1::bigint) i ON CONFLICT DO NOTHING", [pg.Param.text("$contas"), pg.Param.text(outros[0])])?
+
+    let psp = adapters.ledger.LIVRO_PSP
+    let spi = adapters.ledger.LIVRO_SPI
+    let novas: Vec<tigerbeetle.Account> = [
+        tigerbeetle.Account { id: adapters.ledger.id_da_conta(core.ports.CONTA_PI), ledger: psp, code: adapters.ledger.CODIGO_PI },
+        tigerbeetle.Account { id: CAIXA, ledger: spi, code: adapters.ledger.CODIGO_PI },
+        conta_pi(ispb),
+    ]
+    for o in outros { novas.push(conta_pi(o)) }
+    for i in 1..=contas {
+        novas.push(tigerbeetle.Account { id: adapters.ledger.id_da_conta(i), ledger: psp, code: adapters.ledger.CODIGO_CLIENTE, flags: tigerbeetle.DEBITS_MUST_NOT_EXCEED_CREDITS })
+    }
+    for lote in move adapters.spi.fatias(novas, LOTE) { let _ = tb.create_accounts(lote)? }
+
+    // Cada aporte entra nos dois livros, para a Conta PI bater desde o começo.
+    let aportes: Vec<tigerbeetle.Transfer> = []
+    for i in 1..=contas {
+        aportes.push(aporte("$i", adapters.ledger.id_da_conta(core.ports.CONTA_PI), adapters.ledger.id_da_conta(i), APORTE, psp))
+        aportes.push(aporte("pi-$i", CAIXA, adapters.ledger.id_conta_pi(ispb), APORTE, spi))
+    }
+    for o in outros { aportes.push(aporte("pi-$o", CAIXA, adapters.ledger.id_conta_pi(o), APORTE_OUTROS, spi)) }
+    let _ = adapters.ledger.enviar(tb, aportes)?
+}
+
+priv fn conta_pi(ispb: str) -> tigerbeetle.Account {
+    tigerbeetle.Account { id: adapters.ledger.id_conta_pi(ispb), ledger: adapters.ledger.LIVRO_SPI, code: adapters.ledger.CODIGO_PI, flags: tigerbeetle.DEBITS_MUST_NOT_EXCEED_CREDITS }
+}
+
+priv fn aporte(id: str, de: tigerbeetle.U128, para: tigerbeetle.U128, valor: u64, livro: u32) -> tigerbeetle.Transfer {
+    tigerbeetle.Transfer { id: adapters.ledger.id_da_transferencia("aporte", id), debit_account_id: de, credit_account_id: para, amount: tigerbeetle.U128 { lo: valor }, ledger: livro, code: 2 }
+}

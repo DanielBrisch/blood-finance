@@ -1,0 +1,100 @@
+namespace loadgen
+
+@derive(Copy, Eq)
+pub enum Tipo { Saida, Entrada, Interna, Misto }
+
+pub struct Plano { pub tipo: Tipo, pub segundos: u64, pub tarefas: u64, pub taxa: u64, pub contas: u64, pub ispb: str, pub outro: str, pub api_url: str, pub spi_url: str }
+
+@derive(Copy)
+pub struct Enviadas { pub aceitas: u64, pub recusadas: u64 }
+
+priv const ORDENS_POR_ENVIO: u64 = 100
+
+/// Envia Pix pelo tempo pedido, com `tarefas` clientes ao mesmo tempo. Com `taxa`, mantém esse total de
+/// Pix por segundo; com zero, envia o mais rápido que puder.
+pub fn gerar(p: Plano) -> Enviadas needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let fim = std.sys.Clock.now() + p.segundos * 1_000_000_000
+    let total = Enviadas { aceitas: 0, recusadas: 0 }
+    scope {
+        let tarefas = Vec.new_linear<std.tasks.Task<Enviadas, std.tasks.NoError>>()
+        for i in 0..p.tarefas { tarefas.push_linear(fork { cliente(p, i, fim) }) }
+        for t in move tarefas {
+            let x = t.join_ok()
+            total.aceitas = total.aceitas + x.aceitas
+            total.recusadas = total.recusadas + x.recusadas
+        }
+    }
+    total
+}
+
+/// No misto, uma tarefa em cada 32 é o outro PSP, que envia 100 Pix por vez.
+priv fn recebe(p: Plano, i: u64) -> bool { p.tipo == .Entrada || (p.tipo == .Misto && i % 32 == 0) }
+
+/// Intervalo entre os envios de uma tarefa para o total dar `taxa`. No misto, metade é entrada.
+priv fn intervalo(p: Plano, i: u64) -> u64 {
+    if p.taxa == 0 { return 0 }
+    let iguais: u64 = 0
+    for k in 0..p.tarefas { if recebe(p, k) == recebe(p, i) { iguais = iguais + 1 } }
+    let por_envio = if recebe(p, i) { ORDENS_POR_ENVIO } else { 1 }
+    let parte = if p.tipo == .Misto { 2 } else { 1 }
+    1_000_000_000 * iguais * por_envio * parte / p.taxa
+}
+
+priv fn cliente(p: Plano, i: u64, fim: u64) -> Enviadas needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let r = Enviadas { aceitas: 0, recusadas: 0 }
+    let n: u64 = i * 7_919
+    let passo = intervalo(p, i)
+    let vez = std.sys.Clock.now() + passo * i / p.tarefas
+    while std.sys.Clock.now() < fim {
+        if passo > 0 {
+            let agora = std.sys.Clock.now()
+            if vez >= fim { break }
+            if vez > agora { std.sys.Clock.sleep(std.time.Duration { ns: (vez - agora).to_i64() }) }
+            vez = vez + passo
+        }
+        let ok = if recebe(p, i) { receber_lote(p, n) } else { pagar(p, n, p.tipo == .Interna || (p.tipo == .Misto && n % 10 == 0)) }
+        r.aceitas = r.aceitas + ok
+        if ok == 0 { r.recusadas = r.recusadas + 1 }
+        n = n + 1
+    }
+    r
+}
+
+/// Pix de um cliente nosso, pela API.
+priv fn pagar(p: Plano, n: u64, interna: bool) -> u64 needs { http.Client, std.sys.Random } {
+    let conta = n % p.contas + 1
+    let destino = (n * 31 + 1) % p.contas + 1
+    if destino == conta { destino = conta % p.contas + 1 }
+    let chave = if interna { "cliente-$destino" } else { "externo-$destino" }
+    let corpo = "{\"conta\":$conta,\"valor\":${n % 500 + 1},\"chave\":\"$chave\"}"
+    let sorteio = std.sys.Random.bytes(16) ?? return 0
+    let req = http.ClientRequest.post("${p.api_url}/v1/pix").with_bytes_body(std.bytes.of_str(corpo))
+    let pronto = req.with_header("Idempotency-Key", std.enc.hex_str(sorteio)) ?? return 0
+    let r: Option<http.ClientResponse> = try http.Client.execute(pronto)
+    if r is .Some(x) && x.status == 202 { 1 } else { 0 }
+}
+
+/// Pix de outro PSP para clientes nossos, direto no SPI, 100 por envio.
+priv fn receber_lote(p: Plano, n: u64) -> u64 needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let itens: Vec<icom.Item> = []
+    let agora = std.sys.Clock.wall()
+    for m in 0..ORDENS_POR_ENVIO / iso20022.MAX_TRANSACOES {
+        let ordens: Vec<iso20022.Ordem> = []
+        for k in 0..iso20022.MAX_TRANSACOES {
+            let i = (n * ORDENS_POR_ENVIO + m * 10 + k) % p.contas + 1
+            let sorteio = std.sys.Random.bytes(iso20022.SORTEIO) ?? return 0
+            ordens.push(iso20022.Ordem {
+                id: iso20022.id_fim_a_fim(p.outro, agora, sorteio), valor: i % 500 + 1, aceita_em: agora
+                pagador: parte(p.outro, i, "Externo"), recebedor: parte(p.ispb, i, "Cliente")
+            })
+        }
+        itens.push(adapters.spi.item(p.outro, iso20022.ISPB_SPI, .Ordens(ordens)) ?? return 0)
+    }
+    if (try adapters.spi.postar(p.spi_url, p.outro, [itens])) is .Ok(_) { ORDENS_POR_ENVIO } else { 0 }
+}
+
+priv fn parte(ispb: str, i: u64, nome: str) -> iso20022.Parte {
+    let doc = "$i"
+    while doc.len() < 11 { doc = "0$doc" }
+    iso20022.Parte { ispb: ispb.clone(), agencia: "0001", conta: "$i", documento: doc, nome: "$nome $i" }
+}

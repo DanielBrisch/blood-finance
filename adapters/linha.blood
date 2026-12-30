@@ -1,0 +1,91 @@
+/// Formato das transações no banco: enums viram números, na ordem da migração.
+namespace adapters.postgres
+
+@derive(std.Json)
+struct Pessoa { ispb: str, agencia: str, conta: str, documento: str, nome: str }
+
+@derive(std.Json)
+struct Linha {
+    id: str
+    id_original: str
+    tipo: u64
+    direcao: u64
+    conta: u64
+    contra_conta: u64
+    valor: u64
+    devolvido: u64
+    pagador: Pessoa
+    recebedor: Pessoa
+    chave: str
+    estado: u64
+    motivo: str
+    criada_em: i64
+}
+
+@derive(std.Json)
+struct Pedido { dados: Linha, chave: str }
+
+@derive(std.Json)
+struct Avanco { id: str, estado: u64, motivo: str }
+
+@derive(std.Json)
+struct Agencia { agencia: str, conta: str }
+
+@derive(std.Json)
+struct Cliente { id: u64, agencia: str, conta: str, documento: str, nome: str, ativa: bool }
+
+fn pessoa(p: core.domain.Parte) -> Pessoa {
+    Pessoa { ispb: p.ispb.clone(), agencia: p.agencia.clone(), conta: p.conta.clone(), documento: p.documento.clone(), nome: p.nome.clone() }
+}
+
+fn parte(p: Pessoa) -> core.domain.Parte {
+    core.domain.Parte { ispb: p.ispb.clone(), agencia: p.agencia.clone(), conta: p.conta.clone(), documento: p.documento.clone(), nome: p.nome.clone() }
+}
+
+fn numero_do_estado(e: core.domain.Estado) -> u64 {
+    match e { .Criada => 0, .Pendente => 1, .Liquidada => 2, .Rejeitada => 3 }
+}
+
+fn linha(t: core.domain.Transacao) -> Linha {
+    Linha {
+        id: t.id.clone()
+        id_original: t.id_original.clone()
+        tipo: match t.tipo { .Pix => 0, .Devolucao => 1 }
+        direcao: match t.direcao { .Saida => 0, .Entrada => 1, .Interna => 2 }
+        conta: t.conta
+        contra_conta: t.contra_conta
+        valor: t.valor
+        devolvido: t.devolvido
+        pagador: pessoa(t.pagador)
+        recebedor: pessoa(t.recebedor)
+        chave: t.chave.clone()
+        estado: numero_do_estado(t.estado)
+        motivo: t.motivo.clone()
+        criada_em: t.criada_em.ns
+    }
+}
+
+fn transacao(l: Linha) -> core.domain.Transacao {
+    core.domain.Transacao {
+        id: l.id.clone()
+        id_original: l.id_original.clone()
+        tipo: if l.tipo == 0 { .Pix } else { .Devolucao }
+        direcao: match l.direcao { 0 => .Saida, 1 => .Entrada, _ => .Interna }
+        conta: l.conta
+        contra_conta: l.contra_conta
+        valor: l.valor
+        devolvido: l.devolvido
+        pagador: parte(l.pagador)
+        recebedor: parte(l.recebedor)
+        chave: l.chave.clone()
+        estado: match l.estado { 0 => .Criada, 1 => .Pendente, 2 => .Liquidada, _ => .Rejeitada }
+        motivo: l.motivo.clone()
+        criada_em: std.time.Timestamp { ns: l.criada_em }
+    }
+}
+
+/// Lê uma pessoa em JSON, como as colunas `pagador` e `recebedor`.
+pub fn ler_parte(json: str) -> Option<core.domain.Parte> {
+    let p: Option<Pessoa> = try std.json.decode<Pessoa>(json)
+    p.map({ move x => parte(x) })
+}

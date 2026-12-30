@@ -1,0 +1,24 @@
+namespace icom
+
+test "juntar e separar preservam ids e bytes" {
+    let xs = [
+        Item { resource_id: "a1", corpo: std.bytes.of_str("<x>\r\n--quase</x>") },
+        Item { resource_id: "", corpo: std.bytes.of_str("<y>ção</y>") },
+        Item { resource_id: "c3", corpo: [] },
+    ]
+    assert separar(MULTIPART, "", juntar(xs))? == xs
+}
+
+test "uma mensagem simples vem sem multipart" {
+    assert separar(XML, "r", "<x/>")? == [Item { resource_id: "r", corpo: std.bytes.of_str("<x/>") }]
+}
+
+test "envelope inválido é recusado" {
+    let um = Item { corpo: std.bytes.of_str("<x/>") }
+    let bom = juntar([um.clone()])
+    assert (try separar("text/plain", "", bom)) is .Err(_)
+    assert (try separar("multipart/mixed", "", bom)) is .Err(_)
+    assert (try separar(MULTIPART, "", bom[0..bom.len() - 40])) is .Err(_)
+    assert (try separar(MULTIPART, "", juntar([]))) is .Err(_)
+    assert (try separar(MULTIPART, "", juntar(Vec.filled(11, um)))) is .Err(_)
+}

@@ -1,0 +1,60 @@
+/// Redis: atalho de idempotência e cache do DICT. Qualquer falha vira ausência no cache.
+namespace adapters.cache
+
+pub struct Pool { priv livres: std.sync.Channel<redis.Client> }
+
+pub bundle Io = { adapters.postgres.Io }
+
+priv const DIA_S: u64 = 86_400
+priv const DICT_S: u64 = 60
+
+pub fn Pool.abrir(url: str, n: u64) -> Pool needs { Io } fails { redis.Error } {
+    let livres = std.sync.Channel.new<redis.Client>(n)
+    errdefer std.sync.Channel.close_drain(move livres, { move c => c.close() })
+    for _ in 0..n { devolver(livres, redis.Client.connect_url(url)?) }
+    Pool { livres }
+}
+
+priv fn devolver(livres: std.sync.Channel<redis.Client>, move c: redis.Client) needs { Io } {
+    match livres.try_send(move c) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.close(),
+        .Err(.Closed { item }) => item.close(),
+    }
+}
+
+pub fn Pool.fechar(move p: Pool) needs { Io } {
+    let Pool { livres } = move p
+    std.sync.Channel.close_drain(move livres, { move c => c.close() })
+}
+
+priv fn ler(p: Pool, chave: str) -> Option<str> needs { Io } {
+    let c = p.livres.recv() ?? return .None
+    let r = c.get_str(chave) ?? .None
+    devolver(p.livres, move c)
+    r
+}
+
+priv fn gravar(p: Pool, chave: str, valor: str, segundos: u64) needs { Io } {
+    let c = p.livres.recv() ?? return
+    c.set_ex(chave, valor, segundos) ?? ()
+    devolver(p.livres, move c)
+}
+
+pub layer adapters.cache.Idempotencia(cache: Pool): core.ports.Idempotencia needs { Io } {
+    fn lembrar(chave: str) -> Option<str> { ler(cache, "idem:$chave") }
+    fn guardar(chave: str, id: str) { gravar(cache, "idem:$chave", id, DIA_S) }
+}
+
+/// DICT simulado: tabela `chaves` do Postgres com cache curto.
+pub layer adapters.cache.Dict(cache: Pool, banco: adapters.postgres.Pool): core.ports.Dict needs { Io } {
+    fn resolver(chave: str) -> Option<core.domain.Parte> fails { core.ports.Indisponivel } {
+        if ler(cache, "dict:$chave") is .Some(j) {
+            if adapters.postgres.ler_parte(j) is .Some(p) { return .Some(p.clone()) }
+        }
+        let j = banco.texto("SELECT row_to_json(c) FROM (SELECT ispb, agencia, conta, documento, nome FROM chaves WHERE chave = $1) c", [pg.Param.text(chave)])?
+        if j.is_empty() { return .None }
+        gravar(cache, "dict:$chave", j, DICT_S)
+        adapters.postgres.ler_parte(j)
+    }
+}

@@ -1,0 +1,112 @@
+/// Adapter de entrada: a API HTTP do PSP.
+namespace adapters.api
+
+priv const PIX: u32 = 1
+priv const DEVOLVER: u32 = 2
+priv const CONSULTAR: u32 = 3
+priv const SALDO: u32 = 4
+priv const MAX_CORPO: u64 = 16_384
+
+@derive(std.Json)
+pub struct Recebedor { pub ispb: str, pub agencia: str, pub conta: str, pub documento: str, pub nome: str }
+
+@derive(std.Json)
+pub struct NovoPix { pub conta: u64, pub valor: u64, pub chave: str = "", pub recebedor: Option<Recebedor> = .None }
+
+@derive(std.Json)
+pub struct NovaDevolucao { pub valor: u64 }
+
+@derive(std.Json)
+pub struct Pix { pub id: str, pub id_original: str, pub estado: str, pub motivo: str, pub valor: u64, pub devolvido: u64 }
+
+@derive(std.Json)
+pub struct SaldoAtual { pub disponivel: u64, pub a_debitar: u64, pub a_creditar: u64 }
+
+@derive(std.Json)
+pub struct Erro { pub erro: str }
+
+pub bundle Nucleo = { core.ports.Transacoes, core.ports.Ledger, core.ports.Dict, core.ports.Idempotencia, std.sys.Clock, std.sys.Random }
+
+pub layer adapters.api.Rotas: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/v1/pix", PIX, .Worker { max_bytes: .Some(MAX_CORPO) })?
+        b.add_with_plan(.Post, "/v1/pix/{id}/devolucoes", DEVOLVER, .Worker { max_bytes: .Some(MAX_CORPO) })?
+        b.add_with_plan(.Get, "/v1/pix/{id}", CONSULTAR, .Worker {})?
+        b.add_with_plan(.Get, "/v1/contas/{id}/saldo", SALDO, .Worker {})?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.unmatched_response(req) ?? http.Response.status(404)) }
+}
+
+pub layer adapters.api.Tratador(ispb: str): http.WorkerHandler needs { Nucleo } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let r = try { responder(ispb, meta.route_id, req)? } catch {
+            core.ports.Indisponivel { .. } => erro(503, "indisponivel"),
+            std.os.Errno { .. } => erro(503, "indisponivel"),
+            e => recusa(e),
+        }
+        .Reply(r)
+    }
+}
+
+priv fn erro(status: u16, motivo: str) -> http.Response { http.Response.json(status, Erro { erro: motivo.clone() }) }
+
+priv fn recusa(e: core.app.Recusa) -> http.Response {
+    match e {
+        .ContaInvalida => erro(422, "conta_invalida"),
+        .ValorInvalido => erro(422, "valor_invalido"),
+        .RecebedorInvalido => erro(422, "recebedor_invalido"),
+        .ChaveReutilizada => erro(409, "chave_de_idempotencia_reutilizada"),
+        .NaoEncontrada => erro(404, "nao_encontrada"),
+        .Devolucao(_) => erro(422, "devolucao_nao_permitida"),
+    }
+}
+
+priv fn pix(t: core.domain.Transacao) -> Pix {
+    Pix {
+        id: t.id.clone(), id_original: t.id_original.clone(), motivo: t.motivo.clone(), valor: t.valor, devolvido: t.devolvido
+        estado: match t.estado { .Criada => "criada", .Pendente => "pendente", .Liquidada => "liquidada", .Rejeitada => "rejeitada" }
+    }
+}
+
+priv fn responder(ispb: str, rota: u32, req: http.Request) -> http.Response
+    needs { Nucleo } fails { core.app.Recusa, core.ports.Indisponivel, std.os.Errno } {
+    if rota == CONSULTAR {
+        let achadas = core.ports.Transacoes.buscar([(req.param(0) ?? "")])?
+        let .Some(t) = achadas.get_cloned(0) else { return erro(404, "nao_encontrada") }
+        return http.Response.json(200, pix(t))
+    }
+    if rota == SALDO {
+        let conta = std.num.parse_u64((req.param(0) ?? "")) ?? return erro(404, "nao_encontrada")
+        let .Some(s) = core.ports.Ledger.saldo(conta)? else { return erro(404, "nao_encontrada") }
+        return http.Response.json(200, SaldoAtual { disponivel: s.disponivel, a_debitar: s.a_debitar, a_creditar: s.a_creditar })
+    }
+    let chave = req.header("Idempotency-Key") ?? ""
+    if chave.is_empty() || chave.len() > 100 { return erro(400, "idempotency_key") }
+    let texto = std.bytes.to_str(req.body_bytes()) ?? return erro(400, "json")
+    if rota == PIX {
+        let p = std.json.decode<NovoPix>(texto) ?? return erro(400, "json")
+        let recebedor = p.recebedor.map({ move r =>
+            core.domain.Parte { ispb: r.ispb.clone(), agencia: r.agencia.clone(), conta: r.conta.clone(), documento: r.documento.clone(), nome: r.nome.clone() }
+        })
+        let t = core.app.solicitar_pix(ispb, core.app.Pedido { conta: p.conta, valor: p.valor, chave: p.chave.clone(), recebedor }, chave)?
+        return http.Response.json(202, pix(t))
+    }
+    let d = std.json.decode<NovaDevolucao>(texto) ?? return erro(400, "json")
+    http.Response.json(202, pix(core.app.solicitar_devolucao(ispb, (req.param(0) ?? ""), d.valor, chave)?))
+}
+
+/// Serve até o processo terminar. Cada requisição pode bloquear em um dos `trabalhadores`.
+pub fn servir(porta: u64, trabalhadores: u64)
+    needs { http.Exchange, http.WorkerHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: trabalhadores, offload: http.OffloadOptions { max_in_flight: 4096 } })?
+    defer pool.release()
+    provide { http.SseHub.None } {
+        scope {
+            let t = fork { pool.run() }
+            defer t.join_ok()
+            defer pool.close()
+            provide { http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None } { http.serve_exchange(porta.to_u16(), http.ServeOptions {})? }
+        }
+    }
+}

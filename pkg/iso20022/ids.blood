@@ -1,0 +1,51 @@
+/// Identificadores do SPI: IdFimAFim (`E`), IdDevolucao (`D`) e IdMensagem (`M`).
+namespace iso20022
+
+priv const ALFABETO: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+/// `E` + ISPB + `AAAAMMDDhhmm` em UTC + 11 caracteres.
+pub fn id_fim_a_fim(ispb: str, t: std.time.Timestamp, sorteio: [u8]) -> str { operacao("E", ispb, t, sorteio) }
+
+/// `D` + ISPB + `AAAAMMDDhhmm` em UTC + 11 caracteres.
+pub fn id_devolucao(ispb: str, t: std.time.Timestamp, sorteio: [u8]) -> str { operacao("D", ispb, t, sorteio) }
+
+/// `M` + ISPB + 23 caracteres.
+pub fn id_mensagem(ispb: str, sorteio: [u8]) -> str { "M$ispb${sufixo(sorteio, 23)}" }
+
+/// Bytes aleatórios que cada identificador consome.
+pub const SORTEIO: u64 = 23
+
+priv fn operacao(letra: str, ispb: str, t: std.time.Timestamp, sorteio: [u8]) -> str {
+    let minuto = std.time.format_civil(std.time.utc(t), "%Y%m%d%H%M")
+    "$letra$ispb$minuto${sufixo(sorteio, 11)}"
+}
+
+priv fn sufixo(sorteio: [u8], n: u64) -> str {
+    let s = ""
+    for i in 0..n { s.push_byte(ALFABETO.byte(sorteio[i].to_u64() % 62) & 127) }
+    s
+}
+
+/// Confere tamanho, letra inicial, ISPB, data e sufixo.
+pub fn id_valido(id: str, letra: u8) -> bool {
+    if id.len() != 32 || id.byte(0) != letra { return false }
+    for i in 1..32 {
+        let c = id.byte(i)
+        let digito = c >= 48 && c <= 57
+        let maiuscula = c >= 65 && c <= 90
+        let minuscula = c >= 97 && c <= 122
+        let ok = if i < 9 { digito || maiuscula } else if i < 21 { digito } else { digito || maiuscula || minuscula }
+        if !ok { return false }
+    }
+    true
+}
+
+/// ISPB de quem gerou o identificador.
+pub fn ispb_do_id(id: str) -> str { id[1..9].clone() }
+
+/// Momento, com precisão de minuto, em que a operação foi criada.
+pub fn criado_em(id: str) -> std.time.Timestamp fails { Invalida } {
+    if id.len() != 32 { fail Invalida { motivo: "identificador" } }
+    let texto = "${id[9..13]}-${id[13..15]}-${id[15..17]}T${id[17..19]}:${id[19..21]}:00Z"
+    std.time.parse_rfc3339(texto) ?? fail Invalida { motivo: "identificador" }
+}

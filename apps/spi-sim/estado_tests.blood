@@ -1,0 +1,114 @@
+namespace spi_sim
+
+priv const NOS: str = "11111111"
+priv const OUTRO: str = "22222222"
+priv const PIX_A: str = "E11111111202612291200aaaaaaaaaaa"
+priv const PIX_B: str = "E22222222202612291200bbbbbbbbbbb"
+
+priv fn novo(regras: Regras) -> Estado { Estado.novo(regras, NOS, [OUTRO]) }
+
+priv fn mensagem(de: str, move corpo: iso20022.Corpo) -> iso20022.Mensagem {
+    iso20022.Mensagem { cabecalho: iso20022.Cabecalho { de: de.clone(), para: iso20022.ISPB_SPI.clone(), id: "M", criada_em: std.time.Timestamp { ns: 0 } }, corpo }
+}
+
+priv fn pix(id: str, de: str, para: str, valor: u64) -> iso20022.Mensagem {
+    let p = iso20022.Parte { ispb: de.clone(), agencia: "1", conta: "1", documento: "1" }
+    mensagem(de, .Ordens([iso20022.Ordem { id: id.clone(), valor, aceita_em: std.time.Timestamp { ns: 0 }, pagador: p.clone(), recebedor: iso20022.Parte { ispb: para.clone(), ..p } }]))
+}
+
+/// Entrega a mensagem e faz a parte do ledger, sempre com saldo.
+priv fn enviar(mut e: Estado, m: iso20022.Mensagem, agora: u64) {
+    let reservar: Vec<Operacao> = []
+    let encerrar: Vec<Desfecho> = []
+    e.aceitar(m.cabecalho.de, m, agora, mut reservar, mut encerrar)
+    for x in reservar { e.reservada(x.id, true, agora, mut encerrar) }
+    for d in encerrar { e.finalizar(d.id, d.efetivar, d.motivo) }
+}
+
+priv fn passar(mut e: Estado, agora: u64) {
+    let encerrar: Vec<Desfecho> = []
+    e.vencer(agora, mut encerrar)
+    for d in encerrar { e.finalizar(d.id, d.efetivar, d.motivo) }
+}
+
+/// Códigos dos avisos na fila; uma ordem aparece como PAGO.
+priv fn avisos(mut e: Estado) -> str {
+    let out: Vec<str> = []
+    while e.fila.pop_front() is .Some(a) {
+        out.push(match a { .Situacao(s) => "${s.codigo}${s.motivo}", .Ordem(_) => "PAGO", .Devolucao(_) => "DEVOLVIDO" })
+    }
+    std.text.join(out, " ")
+}
+
+test "saída é liquidada uma vez, e a repetição recebe a mesma resposta" {
+    let e = novo(Regras {})
+    enviar(mut e, pix(PIX_A, NOS, OUTRO, 10), 0)
+    assert avisos(mut e) == "ACSC"
+    enviar(mut e, pix(PIX_A, NOS, OUTRO, 10), 1)
+    assert avisos(mut e) == "ACSC"
+    enviar(mut e, pix(PIX_A, NOS, OUTRO, 11), 2)
+    assert avisos(mut e) == "RJCTED05"
+}
+
+test "regras do SPI recusam operações inválidas" {
+    let e = novo(Regras {})
+    enviar(mut e, pix(PIX_A, NOS, NOS, 10), 0)
+    enviar(mut e, pix("E11111111202612291200ccccccccccc", NOS, "99999999", 10), 0)
+    enviar(mut e, pix("E11111111202612291200ddddddddddd", NOS, OUTRO, 0), 0)
+    enviar(mut e, pix("curto", NOS, OUTRO, 1), 0)
+    assert avisos(mut e) == "RJCTAG12 RJCTRC10 RJCTAM01 RJCTFF08"
+}
+
+test "entrada espera a nossa resposta, e sem ela é rejeitada com AB03" {
+    let e = novo(Regras { prazo_ms: 100 })
+    enviar(mut e, pix(PIX_B, OUTRO, NOS, 10), 0)
+    assert avisos(mut e) == "PAGO"
+    let aceite = mensagem(NOS, .Situacoes([iso20022.Situacao { id: PIX_B.clone(), codigo: .ACSP }]))
+    enviar(mut e, aceite, 50)
+    passar(mut e, 200)
+    assert avisos(mut e) == "ACCC"
+
+    let atrasado = "E22222222202612291200eeeeeeeeeee"
+    enviar(mut e, pix(atrasado, OUTRO, NOS, 10), 300)
+    passar(mut e, 399)
+    assert avisos(mut e) == "PAGO"
+    passar(mut e, 400)
+    enviar(mut e, mensagem(NOS, .Situacoes([iso20022.Situacao { id: atrasado.clone(), codigo: .ACSP }])), 401)
+    assert avisos(mut e) == "RJCTAB03 RJCTAB03"
+}
+
+test "falhas simuladas: rejeição, duplicação e silêncio até o reenvio" {
+    let e = novo(Regras { rejeitar: 100, duplicar: 100 })
+    enviar(mut e, pix(PIX_A, NOS, OUTRO, 10), 0)
+    assert avisos(mut e) == "RJCTAC03 RJCTAC03"
+    let mudo = novo(Regras { sem_resposta: 100 })
+    enviar(mut mudo, pix(PIX_A, NOS, OUTRO, 10), 0)
+    assert avisos(mut mudo).is_empty()
+    enviar(mut mudo, pix(PIX_A, NOS, OUTRO, 10), 1)
+    assert avisos(mut mudo) == "ACSC"
+}
+
+test "o lote só é confirmado pelo pedido seguinte e volta se o leitor sumir" {
+    let e = novo(Regras {})
+    enviar(mut e, pix(PIX_B, OUTRO, NOS, 10), 0)
+    let inicio = e.abrir(NOS, 0)
+    assert e.puxar(NOS, inicio, 0) is .Nova(_)
+    let lote = [icom.Item { resource_id: "r1", corpo: [1] }]
+    let proximo = e.entregar(inicio, lote, 0)
+    assert e.puxar(NOS, inicio, 1) is .Pronta { itens, .. } && itens == lote
+    assert e.puxar(OUTRO, proximo, 1) is .Encerrada
+    passar(mut e, 10_000)
+    assert e.puxar(NOS, proximo, 10_000) is .Encerrada
+    let outro = e.abrir(NOS, 10_000)
+    assert e.puxar(NOS, outro, 10_000) is .Pronta { itens, proximo } && itens == lote && e.puxar(NOS, proximo, 10_001) is .Vazia
+}
+
+test "o limite do Bacen devolve quantos segundos esperar" {
+    let e = novo(Regras { limitar: true })
+    assert e.gastar(NOS, FICHAS_MAX, 0).is_none()
+    assert e.gastar(NOS, 100.0, 0) == .Some(1)
+    assert e.gastar(NOS, 750.0, 1_000).is_none()
+    // Dois envios simultâneos podem chegar aqui fora de ordem.
+    assert e.gastar(NOS, 1.0, 999) == .Some(1)
+    assert e.gastar(NOS, 1_500.0, 1_000) == .Some(3)
+}

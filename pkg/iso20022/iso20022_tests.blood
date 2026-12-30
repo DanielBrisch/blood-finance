@@ -1,0 +1,68 @@
+namespace iso20022
+
+priv const AGORA: std.time.Timestamp = std.time.Timestamp { ns: 1_798_588_800_123_000_000 }
+
+priv fn cab() -> Cabecalho { Cabecalho { de: "11111111", para: ISPB_SPI, id: "M1111111112345678901234567890123", criada_em: AGORA } }
+
+priv fn parte(ispb: str, conta: str, nome: str) -> Parte {
+    Parte { ispb: ispb.clone(), agencia: "0001", conta: conta.clone(), documento: "70000000000", nome: nome.clone() }
+}
+
+pub fn exemplos() -> Vec<Mensagem> {
+    let e = "E1111111120261230120012345678900"
+    let d = "D2222222220261230120012345678900"
+    [
+        Mensagem { cabecalho: cab(), corpo: .Ordens([
+            Ordem { id: e.clone(), valor: 150_005, aceita_em: AGORA, pagador: parte("11111111", "500000", "João & Maria <Ltda>"), recebedor: parte("22222222", "600000", ""), chave: "ana@exemplo.com" },
+            Ordem { id: "E1111111120261230120012345678901", valor: 1, aceita_em: AGORA, pagador: parte("11111111", "500000", "Ana"), recebedor: parte("22222222", "600000", "") },
+        ]) },
+        Mensagem { cabecalho: cab(), corpo: .Devolucoes([Devolucao { id: d.clone(), id_original: e.clone(), valor: 99, ispb_devolvedor: "22222222", ispb_recebedor: "11111111" }]) },
+        Mensagem { cabecalho: cab(), corpo: .Situacoes([
+            Situacao { id: e.clone(), codigo: .ACSP },
+            Situacao { id: d, id_original: e.clone(), codigo: .RJCT, motivo: "AC03" },
+            Situacao { id: e.clone(), codigo: .ACCC },
+            Situacao { id: e, codigo: .ACSC },
+        ]) },
+    ]
+}
+
+test "toda mensagem escrita é lida de volta igual" {
+    for m in exemplos() { assert ler(m.para_xml())? == m }
+}
+
+test "XML dos exemplos, para conferir com o XSD" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("XML_DIR") is .Some(dir) {
+            let i: u64 = 0
+            for m in exemplos() {
+                std.sys.write_text("$dir/$i.xml", m.para_xml())?
+                i = i + 1
+            }
+        }
+    }
+}
+
+test "mensagem inválida é recusada" {
+    assert (try ler("<Envelope>")) is .Err(_)
+    assert (try ler("isto não é XML")) is .Err(_)
+    let xml = exemplos()[0].para_xml()
+    assert (try ler(xml.replace("E1111111120261230120012345678900", "E123"))) is .Err(_)
+    assert (try ler(xml.replace("1500.05", "15,00"))) is .Err(_)
+    assert (try ler(xml[0..xml.len() - 12])) is .Err(_)
+}
+
+test "valores" {
+    for v in [0u64, 1, 10, 99, 100, 150_005, 999_999_999_999] { assert ler_valor(formatar_valor(v))? == v }
+    assert ler_valor("10")? == 1_000 && ler_valor("10.5")? == 1_050
+    for s in ["", ".5", "-1.00", "1.234", "1.2.3", "99999999999999999999"] { assert (try ler_valor(s)) is .Err(_) }
+}
+
+test "identificadores" {
+    let sorteio: Vec<u8> = [i.to_u8() for i in 200..223]
+    let e = id_fim_a_fim("11111111", AGORA, sorteio)
+    assert id_valido(e, 69) && !id_valido(e, 68) && ispb_do_id(e) == "11111111"
+    assert e[9..21] == std.time.format_civil(std.time.utc(AGORA), "%Y%m%d%H%M")
+    assert criado_em(e)?.ns == AGORA.ns / 60_000_000_000 * 60_000_000_000
+    assert id_valido(id_devolucao("11111111", AGORA, sorteio), 68)
+    assert id_mensagem("11111111", sorteio).len() == 32
+}
