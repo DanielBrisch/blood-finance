@@ -123,3 +123,7 @@ O limite é o disco, não a CPU. Postgres, TigerBeetle e RabbitMQ esperam cada g
 
 - **TigerBeetle:** a Blood não tem client. Usamos o nosso, em um [branch do fork](https://github.com/DanielBrisch/blood/tree/feat/tigerbeetle/pkg/tigerbeetle).
 - **Temporal:** o [SDK para Blood](https://github.com/jmeyers35/temporal-blood) é experimental e não declara licença.
+
+## Licença
+
+[MIT](LICENSE)
