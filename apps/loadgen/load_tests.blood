@@ -1,0 +1,90 @@
+namespace loadgen
+
+priv const MS: u64 = 1_000_000
+priv const REPLY: str = "{\"id\":\"E1\",\"original_id\":\"\",\"state\":\"created\",\"reason\":\"\",\"amount\":1,\"refunded\":0}"
+
+bundle Fakes = { std.sys.Clock.Test, std.sys.Random.Live, std.tasks.Tasks.Deterministic }
+
+/// Every answer takes `ms` on the test clock, which only moves when someone waits.
+priv layer Slow(ms: u64): http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sys.Clock.sleep(std.time.Duration { ns: (ms * MS).to_i64() })
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+priv fn plan(kind: Kind, tasks: u64, rate: u64) -> Plan {
+    Plan { kind, seconds: 1, tasks, rate, accounts: 10, ispb: "11111111", other: "22222222", api_url: "http://api.test", spi_url: "http://spi.test" }
+}
+
+/// One second of load from a single client, with the API and the SPI always giving the same answer.
+priv fn run(kind: Kind, rate: u64, answer_ms: u64, status: u16) -> Sent
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on(.Post, .Any, status, REPLY)
+    provide { Slow(answer_ms) } { generate(plan(kind, 1, rate)) }
+}
+
+priv fn due_ms(s: Sent) -> Vec<u64> { s.accepted.map({ a => a.due.to_u64() / MS }) }
+priv fn api_ms(s: Sent) -> Vec<u64> { s.accepted.map({ a => a.api / MS }) }
+
+test "a fast API keeps the pace, and each Pix counts from its turn" {
+    provide { Fakes, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = run(.Outgoing, 5, 10, 202)
+        assert due_ms(s) == [0, 200, 400, 600, 800]
+        assert api_ms(s) == [10, 10, 10, 10, 10]
+        assert s.refused == 0 && s.skipped == 0
+    }
+}
+
+test "a slow API does not hide the wait: late Pix still count from when they were due" {
+    provide { Fakes, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = run(.Outgoing, 10, 250, 202)
+        assert due_ms(s) == [0, 100, 200, 300]
+        assert api_ms(s) == [250, 400, 550, 700]
+        assert s.skipped == 6
+    }
+}
+
+test "without a rate, each Pix is due when the client is free" {
+    provide { Fakes, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = run(.Outgoing, 0, 250, 202)
+        assert due_ms(s) == [0, 250, 500, 750]
+        assert api_ms(s) == [250, 250, 250, 250]
+        assert s.skipped == 0
+    }
+}
+
+test "a refused submission counts all of its Pix" {
+    provide { Fakes, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let one = run(.Outgoing, 5, 10, 503)
+        assert one.accepted.is_empty() && one.refused == 5
+        let batches = run(.Incoming, 200, 10, 500)
+        assert batches.accepted.is_empty() && batches.refused == 200
+    }
+}
+
+test "incoming Pix have distinct ids and no API time" {
+    provide { Fakes, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s = run(.Incoming, 200, 10, 201)
+        assert s.accepted.len() == 200 && s.refused == 0
+        let ids = Set.new<str>()
+        for a in s.accepted { ids.insert(a.id.clone()) }
+        assert ids.len() == 200
+        assert !s.accepted.any({ a => a.api > 0 })
+    }
+}
+
+test "the clients together offer the requested rate, half of it incoming" {
+    let p = plan(.Mixed, 64, 400)
+    let incoming: u64 = 0
+    let ours: u64 = 0
+    for i in 0..p.tasks {
+        let in_100_s = 100_000_000_000 / interval(p, i) * per_submission(p, i)
+        if is_incoming(p, i) { incoming = incoming + in_100_s } else { ours = ours + in_100_s }
+    }
+    assert incoming == 20_000 && ours == 19_964
+}

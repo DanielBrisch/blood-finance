@@ -6,7 +6,7 @@ pub enum Kind { Outgoing, Incoming, Internal, Mixed }
 pub struct Plan { pub kind: Kind, pub seconds: u64, pub tasks: u64, pub rate: u64, pub accounts: u64, pub ispb: str, pub other: str, pub api_url: str, pub spi_url: str }
 
 /// An accepted Pix. `due` is when it should have been sent, so a slow system cannot hide the wait by
-/// delaying the generator. `api` is how long the API took to answer, or zero if it came from another PSP.
+/// delaying the generator. `api` goes from there to the API's answer, or is zero if it came from another PSP.
 @derive(std.Json)
 pub struct Accepted { pub id: str, pub due: i64, pub api: u64 }
 

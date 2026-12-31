@@ -118,6 +118,7 @@ blood test core
 blood test pkg/iso20022
 blood test pkg/icom
 blood test apps/spi-sim
+blood test apps/loadgen
 blood test adapters          # needs the services running and leaves data behind; run scripts/reset.sh afterwards
 scripts/test-failures.sh     # failing SPI, killed worker and CDC; the money must balance
 ```
@@ -132,7 +133,7 @@ scripts/bench.sh save        # keeps a baseline for this machine
 scripts/bench.sh compare     # exits with 2 if something got slower or allocates more
 
 scripts/reset.sh
-scripts/bench-load.sh        # the whole system: every load three times, 5 minutes or more
+scripts/bench-load.sh        # the whole system: every load three times, 4 minutes or more
 KIND=outgoing RATES="400 0" scripts/bench-load.sh 5 10   # 5 runs of 10 s, paced at 400/s and at the maximum
 ```
 
@@ -144,20 +145,17 @@ All figures below come from a single computer (Ryzen 5 5600, 16 GB, WSL2 with 4 
 
 Mixed load, `stress` profile, three runs of 8 s for each row, as median (minimum to maximum):
 
-| Offered Pix/s | Settled Pix/s | p50 ms | p99 ms | API p99 ms | CPU % | Disk busy % |
-|---|---|---|---|---|---|---|
-| 400 | 348 (313 to 397) | 364 (144 to 3445) | 2687 (1060 to 6635) | 156 (68 to 321) | 26 (25 to 35) | 96 (93 to 97) |
-| 800 | 778 (760 to 790) | 283 (245 to 804) | 1752 (1623 to 4131) | 167 (152 to 496) | 43 (40 to 46) | 94 (93 to 94) |
-| 1600 | 1490 (1488 to 1556) | 381 (320 to 983) | 1467 (1198 to 3590) | 173 (117 to 752) | 59 (55 to 63) | 91 (90 to 94) |
-| 2400 | 2103 (1908 to 2278) | 813 (794 to 844) | 2951 (2226 to 3009) | 327 (155 to 518) | 68 (68 to 72) | 88 (88 to 89) |
-| maximum | 2736 (2364 to 3225) | 4336 (2865 to 6346) | 6058 (4565 to 8438) | 202 (130 to 257) | 71 (69 to 75) | 74 (67 to 79) |
+| Offered Pix/s | Settled Pix/s | p50 ms | p99 ms | API p99 ms | CPU % | Disk busy % | Flush ms |
+|---|---|---|---|---|---|---|---|
+| 400 | 395 (364 to 397) | 176 (163 to 575) | 2426 (391 to 2564) | 98 (24 to 118) | 38 (31 to 47) | 93 (90 to 93) | 1.5 (1.3 to 1.6) |
+| 1200 | 1181 (1082 to 1186) | 284 (252 to 565) | 1679 (1477 to 2257) | 141 (122 to 231) | 60 (54 to 67) | 92 (87 to 92) | 1.7 (1.7 to 1.9) |
+| 2000 | 1856 (1731 to 1940) | 890 (805 to 1150) | 2846 (2363 to 2954) | 265 (136 to 369) | 67 (65 to 68) | 84 (83 to 85) | 2 (1.8 to 2) |
+| maximum | 2858 (2696 to 2899) | 6130 (5178 to 6779) | 8168 (6800 to 8413) | 215 (142 to 224) | 71 (69 to 74) | 60 (47 to 68) | 2.2 (1.6 to 2.3) |
 
 - **Latency** runs from when each Pix was due to be sent to its final state in Postgres, so it includes the queues, the simulated SPI and the CDC. A slow system cannot hide the wait by delaying the generator.
-- **API** is the time until the `202`, for the Pix sent through the API.
+- **API** also runs from when the Pix was due, until the `202`. It covers only the Pix sent through the API.
 - **Settled** counts from the first Pix due to the last one settled, so the time to empty the queues lowers it.
 - **CPU** includes the load generator and the simulated SPI.
-
-These runs predate the pause that the script now makes between runs, so part of the spread is one run's delayed writes landing on the next.
 
 At low load the disk is the limit: Postgres, TigerBeetle and RabbitMQ all wait for each write to reach the same SSD, and concurrent Pix share those writes better as the load grows. At the maximum the CPU is also heavily used. The state of the disk matters more than anything else: with this SSD saturated, a flush took 14 to 19 ms instead of about 2 ms, and 400/s offered settled only 71 to 92/s.
 
