@@ -1,0 +1,13 @@
+namespace adapters
+
+pub fn bench_ledger_reference(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() { n = adapters.ledger.reference("E1111111120261230120012345678900").len().black_box() }
+    n
+}
+
+pub fn bench_ledger_transfer_id(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() { n = adapters.ledger.transfer_id("reservation", "E1111111120261230120012345678900").lo.black_box() }
+    n
+}

@@ -124,22 +124,59 @@ scripts/test-failures.sh     # failing SPI, killed worker and CDC; the money mus
 
 In three consecutive runs of the failure test, with clean data and the worker and the CDC killed three times in each, every Pix (6,050 to 25,522 per run) reached an outcome and the money balanced.
 
-## Measured throughput
+## Benchmarks
 
-Everything on a single computer (Ryzen 5 5600, 16 GB, WSL2 with 4 GB and 4 processors, Kingston A400 SATA SSD), with other programs open, in runs of 4 to 15 s:
+```sh
+scripts/bench.sh             # CPU-bound code only, no services needed, about a minute
+scripts/bench.sh save        # keeps a baseline for this machine
+scripts/bench.sh compare     # exits with 2 if something got slower or allocates more
 
-| Load | Pix/s | p50 | p95 | p99 |
-|---|---|---|---|---|
-| Mixed, paced at 400/s, `stress` | 396 | 0.09 to 0.19 s | 0.6 to 1.1 s | 0.8 to 1.5 s |
-| Mixed, paced at 400/s, `bacen` | 398 | 0.06 to 0.13 s | 0.2 to 0.3 s | 0.2 to 0.4 s |
-| Mixed, maximum, `stress` | 2,874 | queued | | |
-| Incoming only, 5,000/s offered | 2,688 | queued | | |
-| Outgoing only, maximum | 1,855 | 0.44 s | 0.93 s | 1.07 s |
-| Internal only, maximum | 1,677 | 0.13 s | 0.34 s | 0.44 s |
+scripts/reset.sh
+scripts/bench-load.sh        # the whole system: every load three times, 5 minutes or more
+KIND=outgoing RATES="400 0" scripts/bench-load.sh 5 10   # 5 runs of 10 s, paced at 400/s and at the maximum
+```
 
-Ranges cover the three kinds of Pix. Latency runs from receipt to the final state in Postgres, so it includes the CDC. Each line is a single run on clean data, and results vary: beyond the maximum the queues grow and throughput can drop, down to 826/s in one 8 s run with 5,000/s offered.
+`scripts/bench-load.sh` prints the median and range of the runs and keeps the details in `.data/bench`. Compare two results only if their flush times are similar.
 
-The bottleneck is the disk, not the CPU. Postgres, TigerBeetle and RabbitMQ all wait for each write to reach the same SSD. The numbers varied a lot between runs, and another heavy program on the same disk slows everything down or stalls Temporal. Measure again on your own machine.
+All figures below come from a single computer (Ryzen 5 5600, 16 GB, WSL2 with 4 GB and 4 processors, Kingston A400 SATA SSD), with other programs open. Measure again on your own machine.
+
+### Whole system
+
+Mixed load, `stress` profile, three runs of 8 s for each row, as median (minimum to maximum):
+
+| Offered Pix/s | Settled Pix/s | p50 ms | p99 ms | API p99 ms | CPU % | Disk busy % |
+|---|---|---|---|---|---|---|
+| 400 | 348 (313 to 397) | 364 (144 to 3445) | 2687 (1060 to 6635) | 156 (68 to 321) | 26 (25 to 35) | 96 (93 to 97) |
+| 800 | 778 (760 to 790) | 283 (245 to 804) | 1752 (1623 to 4131) | 167 (152 to 496) | 43 (40 to 46) | 94 (93 to 94) |
+| 1600 | 1490 (1488 to 1556) | 381 (320 to 983) | 1467 (1198 to 3590) | 173 (117 to 752) | 59 (55 to 63) | 91 (90 to 94) |
+| 2400 | 2103 (1908 to 2278) | 813 (794 to 844) | 2951 (2226 to 3009) | 327 (155 to 518) | 68 (68 to 72) | 88 (88 to 89) |
+| maximum | 2736 (2364 to 3225) | 4336 (2865 to 6346) | 6058 (4565 to 8438) | 202 (130 to 257) | 71 (69 to 75) | 74 (67 to 79) |
+
+- **Latency** runs from when each Pix was due to be sent to its final state in Postgres, so it includes the queues, the simulated SPI and the CDC. A slow system cannot hide the wait by delaying the generator.
+- **API** is the time until the `202`, for the Pix sent through the API.
+- **Settled** counts from the first Pix due to the last one settled, so the time to empty the queues lowers it.
+- **CPU** includes the load generator and the simulated SPI.
+
+These runs predate the pause that the script now makes between runs, so part of the spread is one run's delayed writes landing on the next.
+
+At low load the disk is the limit: Postgres, TigerBeetle and RabbitMQ all wait for each write to reach the same SSD, and concurrent Pix share those writes better as the load grows. At the maximum the CPU is also heavily used. The state of the disk matters more than anything else: with this SSD saturated, a flush took 14 to 19 ms instead of about 2 ms, and 400/s offered settled only 71 to 92/s.
+
+Each kind alone was only measured in single runs, before this script: up to 1,855/s outgoing, 1,677/s internal and 2,688/s incoming.
+
+### Code
+
+| Operation | Time | Instructions |
+|---|---|---|
+| Read a `pacs.008` with 10 Pix | 29 µs | 402,000 |
+| Write a `pacs.008` with 10 Pix | 8.3 µs | 111,000 |
+| Read a `pacs.002` with 10 statuses | 6.6 µs | 92,000 |
+| Write a `pacs.002` with 10 statuses | 2.2 µs | 33,000 |
+| Join 10 messages of 9 kB into an ICOM envelope | 3.0 µs | 25,000 |
+| Split an ICOM envelope with 10 messages of 9 kB | 73 µs | 1,224,000 |
+| Derive a ledger transfer id | 0.12 µs | 1,100 |
+| Derive a ledger reference | 0.37 µs | 3,900 |
+
+Times vary with whatever else is running. Instruction counts barely change, so `compare` relies on them first.
 
 ## Dependencies worth knowing about
 
