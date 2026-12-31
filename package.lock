@@ -116,8 +116,8 @@ Lock {
       url: "https://github.com/DanielBrisch/blood"
       version: "0.1.0"
       ref: "refs/heads/feat/tigerbeetle"
-      commit: "fb747ccaefc20de3312fd37928cc3429b3baa9a2"
-      hash: "blake3:f44cf0ed7ca880aca7770e7edc5f00d40d43be515e0e1f715212fcf1e5b7bfe3"
+      commit: "14baa4b357f5e46e6a83cc40c6ab03b50371c170"
+      hash: "blake3:5e5375b5e88d2de1c452f5fc2d2a093eea04188c77e739aa84f1649e69e03441"
       path: "pkg/tigerbeetle"
       allow_ffi: true
     }
