@@ -2,7 +2,7 @@ namespace worker
 
 /// Can be killed at any time: the queue redelivers whatever was not confirmed.
 pub fn main() fails { pg.Error, tigerbeetle.Error } {
-    provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.local_client()) } {
+    provide { std.sys.Host, tigerbeetle.Native, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(adapters.spi.local_client()), Stderr } {
         let c = adapters.Config.from_env()
         let concurrency = adapters.number("WORKER_CONCURRENCY", 2)
         let database = adapters.postgres.Pool.open(c.postgres_url, concurrency * 2 + 1)?
@@ -24,4 +24,8 @@ pub fn main() fails { pg.Error, tigerbeetle.Error } {
             }
         }
     }
+}
+
+layer Stderr: adapters.log.Log needs { std.sys.Stdio } {
+    fn write(line: str) { std.sys.Stdio.eprintln(line) }
 }

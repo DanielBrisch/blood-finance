@@ -1,9 +1,14 @@
 /// Ports: what the core needs from the world. Each adapter is a `layer`.
 namespace core.ports
 
-/// The resource did not answer. The operation may have been applied; all of them can be repeated.
+/// The resource did not do what was asked. The operation may have been applied; all of them can be repeated.
 @derive(Eq, Show)
-pub struct Unavailable { pub resource: str, pub detail: str = "" }
+pub struct Unavailable {
+    pub resource: str
+    pub detail: str = ""
+    /// It answered that this data is wrong, so repeating will not help. When in doubt, false.
+    pub refused: bool = false
+}
 
 /// The PSP's PI account, the counterpart of everything that comes in or goes out.
 pub const PI_ACCOUNT: u64 = 0

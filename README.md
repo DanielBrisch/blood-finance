@@ -25,7 +25,7 @@ A high-volume Pix simulator, incoming and outgoing, written in [Blood](https://b
 |---|---|
 | TigerBeetle | Ledger: owns balances and reservations |
 | Postgres | Requests, accounts, Pix keys and the outbox; states and statements, written from the ledger events |
-| RabbitMQ | The `pix.out`, `spi.in` and `ledger.events` queues |
+| RabbitMQ | The `pix.out`, `spi.in` and `ledger.events` queues, and `worker.dead` for what could not be processed |
 | Redis | Idempotency shortcut and cache for the Pix key directory (DICT) |
 | Temporal | Long flows only: unanswered Pix and reconciliation |
 
@@ -47,6 +47,16 @@ What protects the money:
 - TigerBeetle itself prevents negative balances.
 - A missing answer never voids a reservation, because the SPI may already have settled. Temporal keeps asking until there is an outcome.
 - Amounts are always whole cents.
+
+### When a message fails
+
+- **A service does not answer** (Postgres, TigerBeetle, the SPI or RabbitMQ): the messages go back to their queue and are tried again every second, for as long as it takes. Any error that leaves doubt counts as this case.
+- **A service answers that the data itself is wrong** (a Postgres error of class 22 or 23, or a 400, 413 or 422 from the SPI): the worker isolates the message, tries it five times and moves it to the `worker.dead` queue. The rest keeps flowing.
+- **The message cannot be read:** it goes to `spi.invalid` or `ledger.invalid` at once.
+
+A message from the SPI is moved whole, with its up to 10 operations. The headers of a message in `worker.dead` say which `queue` it came from, the `error` and the number of `attempts`. Nothing reads that queue. The money stays where TigerBeetle has it, reservations included, until someone fixes the cause and publishes the body to the original queue again, which is always safe.
+
+The worker reports failures in `.data/worker.log`: one line for each message set aside, and, while a service is down, one line per consumer every 30 seconds. TigerBeetle's own client adds its connection warnings. Logs are kept when a program restarts.
 
 ## Layout
 
@@ -119,7 +129,7 @@ blood test pkg/iso20022
 blood test pkg/icom
 blood test apps/spi-sim
 blood test apps/loadgen
-blood test adapters          # needs the services running and leaves data behind; run scripts/reset.sh afterwards
+blood test adapters          # needs the services running, but not the worker, and leaves data behind; run scripts/reset.sh afterwards
 scripts/test-failures.sh     # failing SPI, killed worker and CDC; the money must balance
 scripts/lint.sh              # fails on warnings that are not in scripts/lint-baseline.txt
 ```

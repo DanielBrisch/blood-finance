@@ -1,0 +1,34 @@
+/// What the worker says about its failures.
+namespace adapters.log
+
+/// Where the lines go.
+pub shareable service Log { fn write(line: str) }
+
+/// While a service is down, each loop repeats itself only this often.
+priv const QUIET_NS: u64 = 30_000_000_000
+
+pub fn say(origin: str, text: str) needs { Log, std.sys.Clock } {
+    Log.write("${iso20022.format_date(std.sys.Clock.wall())} $origin: ${text.replace("\n", " ")}")
+}
+
+/// The failures in a row of one loop.
+pub struct Failures { priv origin: str, priv resource: str, priv count: u64, priv quiet_until: u64 }
+
+pub fn Failures.new(origin: str) -> Failures { Failures { origin: origin.clone(), resource: "", count: 0, quiet_until: 0 } }
+
+/// Writes the first failure, and then one line per interval while the same resource keeps failing.
+pub fn Failures.add(mut f: Failures, e: core.ports.Unavailable, context: str = "") needs { Log, std.sys.Clock } {
+    f.count = f.count + 1
+    let now = std.sys.Clock.now()
+    if e.resource == f.resource && now < f.quiet_until { return }
+    f.resource = e.resource.clone()
+    f.quiet_until = now + QUIET_NS
+    say(f.origin, "${e.resource} failed, ${f.count} in a row: ${e.detail}$context")
+}
+
+pub fn Failures.clear(mut f: Failures) needs { Log, std.sys.Clock } {
+    if f.count == 0 { return }
+    say(f.origin, "working again, failures: ${f.count}")
+    f.count = 0
+    f.resource = ""
+}

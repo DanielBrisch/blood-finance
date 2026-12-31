@@ -3,7 +3,8 @@ mkdir -p .data
 set -a; . "$1"; set +a
 start() {
     if [ -f ".data/$1.pid" ] && kill -0 "$(cat ".data/$1.pid")" 2>/dev/null; then return; fi
-    setsid nohup "${@:2}" >".data/$1.log" 2>&1 </dev/null &
+    echo "--- $(date -u +%FT%TZ) starting $1" >>".data/$1.log"
+    setsid nohup "${@:2}" >>".data/$1.log" 2>&1 </dev/null &
     echo $! >".data/$1.pid"
 }
 wait_port() {

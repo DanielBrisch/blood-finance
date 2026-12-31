@@ -71,7 +71,7 @@ pub fn post_batches(url: str, ispb: str, batches: [Vec<icom.Item>]) needs { http
                     deferred.push(remaining[i].clone())
                     delay = std.num.max(delay, r.retry_after_secs() ?? 1)
                 }
-                .Ok(r) => fail unavailable("HTTP ${r.status}"),
+                .Ok(r) => fail failure(r.status),
                 .Err(e) => fail unavailable("$e"),
             }
             i = i + 1
@@ -81,6 +81,11 @@ pub fn post_batches(url: str, ispb: str, batches: [Vec<icom.Item>]) needs { http
         std.sys.Clock.sleep(std.time.Duration { ns: delay.to_i64() * 1_000_000_000 })
     }
     fail unavailable("SPI send limit")
+}
+
+/// Only these say that the message itself is wrong.
+pub fn failure(status: u16) -> core.ports.Unavailable {
+    core.ports.Unavailable { resource: "spi", detail: "HTTP $status", refused: status == 400 || status == 413 || status == 422 }
 }
 
 priv fn unavailable(detail: str) -> core.ports.Unavailable { core.ports.Unavailable { resource: "spi", detail: detail.clone() } }

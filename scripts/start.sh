@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts TigerBeetle, its CDC, the simulated SPI, the API and the worker in the background. Output goes to .data/*.log.
+# Starts TigerBeetle, its CDC, the simulated SPI, the API and the worker in the background. Output is appended to .data/*.log.
 # Usage: scripts/start.sh [environment file, default .env.mock]
 set -euo pipefail
 cd "$(dirname "$0")/.."
