@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        with:
+          cache: 'false'
+      # apps/spi-sim and apps/loadgen link the TigerBeetle client even in their unit tests.
+      - name: Install the TigerBeetle client
+        env:
+          COMMIT: 7029354f4dbfe0b9c5466e57aff109fa60a1559b # v0.18.2
+        run: |
+          cd "$(mktemp -d)"
+          url="https://raw.githubusercontent.com/tigerbeetle/tigerbeetle-go/$COMMIT/native"
+          curl -fsSL --retry 3 -o libtb_client.a "$url/libtb_client_x86_64-linux.a"
+          curl -fsSL --retry 3 -o tb_client.h "$url/tb_client.h"
+          sha256sum --check --strict <<'SUMS'
+          addca66af226a2dc6f02c37333a1a04919f16b85b05e379582c0316bc98a518d  libtb_client.a
+          63638f279450f5e66ebf9b95fdd184d587ccbb8feb1d7df5d1c74b29bd74740f  tb_client.h
+          SUMS
+          sudo install -m 644 libtb_client.a /usr/local/lib/
+          sudo install -m 644 tb_client.h /usr/local/include/
+      - run: blood pkg fetch
+      - run: blood test core pkg/iso20022 pkg/icom apps/spi-sim apps/loadgen
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        with:
+          cache: 'false'
+      - run: blood pkg fetch
+      - run: scripts/lint.sh

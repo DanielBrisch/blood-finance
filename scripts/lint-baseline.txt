@@ -1,0 +1,4 @@
+conditional_assert iso20022.example XML, to check against the XSD
+empty_catch_swallow adapters.queue.read_icom
+empty_catch_swallow adapters.queue.relay_outbox
+empty_catch_swallow core.app.request_refund
