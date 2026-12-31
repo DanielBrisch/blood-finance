@@ -1,0 +1,19 @@
+namespace icom
+
+priv fn envelope() -> Vec<Item> { Vec.filled(10, Item { resource_id: "0123456789abcdef0123456789abcdef", body: Vec.filled(9_000, 60u8) }) }
+
+pub fn bench_join_10_messages(mut b: std.perf.Bencher) -> u64 {
+    let xs = envelope()
+    let n: u64 = 0
+    while b.step() { n = join(xs).len().black_box() }
+    n
+}
+
+pub fn bench_split_10_messages(mut b: std.perf.Bencher) -> u64 {
+    let body = join(envelope())
+    let n: u64 = 0
+    while b.step() {
+        if (try split(MULTIPART, "", body)) is .Ok(xs) { n = xs.len().black_box() }
+    }
+    n
+}

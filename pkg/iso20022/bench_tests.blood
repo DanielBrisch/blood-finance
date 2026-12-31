@@ -1,0 +1,33 @@
+namespace iso20022
+
+priv fn full(kind: u8) -> Message {
+    let id = "E1111111120261230120012345678900"
+    let orders: Vec<Order> = []
+    let statuses: Vec<Status> = []
+    for _ in 0..MAX_TRANSACTIONS {
+        orders.push(Order { id: id.clone(), amount: 150_005, accepted_at: NOW, payer: party("11111111", "500000", "Customer 1"), payee: party("22222222", "600000", "External 1"), key: "external-9" })
+        statuses.push(Status { id: id.clone(), code: .ACSC })
+    }
+    Message { header: head(), body: if kind == 0 { .Orders(orders) } else { .Statuses(statuses) } }
+}
+
+priv fn read_loop(mut b: std.perf.Bencher, kind: u8) -> u64 {
+    let xml = full(kind).to_xml()
+    let n: u64 = 0
+    while b.step() {
+        if (try read(xml)) is .Ok(m) { n = m.operations().black_box() }
+    }
+    n
+}
+
+priv fn write_loop(mut b: std.perf.Bencher, kind: u8) -> u64 {
+    let m = full(kind)
+    let n: u64 = 0
+    while b.step() { n = m.to_xml().len().black_box() }
+    n
+}
+
+pub fn bench_write_10_orders(mut b: std.perf.Bencher) -> u64 { write_loop(mut b, 0) }
+pub fn bench_read_10_orders(mut b: std.perf.Bencher) -> u64 { read_loop(mut b, 0) }
+pub fn bench_write_10_statuses(mut b: std.perf.Bencher) -> u64 { write_loop(mut b, 1) }
+pub fn bench_read_10_statuses(mut b: std.perf.Bencher) -> u64 { read_loop(mut b, 1) }
