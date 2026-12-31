@@ -56,7 +56,7 @@ What protects the money:
 
 A message from the SPI is moved whole, with its up to 10 operations. The headers of a message in `worker.dead` say which `queue` it came from, the `error` and the number of `attempts`. Nothing reads that queue. The money stays where TigerBeetle has it, reservations included, until someone fixes the cause and publishes the body to the original queue again, which is always safe.
 
-The worker reports failures in `.data/worker.log`: one line for each message set aside, and, while a service is down, one line per consumer every 30 seconds. TigerBeetle's own client adds its connection warnings. Logs are kept when a program restarts.
+The worker reports failures in `.data/worker.log`: one line for each message set aside, and, while a service is down, one line per consumer every 30 seconds. TigerBeetle's client follows the same interval for its connection warnings, once per process. Logs are kept when a program restarts.
 
 ## Layout
 
