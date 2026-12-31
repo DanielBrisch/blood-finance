@@ -106,14 +106,14 @@ pub fn Pool.text(p: Pool, sql: str, params: [pg.Param]) -> str needs { Io } fail
     let r = try c.query(sql, params, std.hash.xxh64(sql, 0), .Auto)
     // A failed connection may hold half a reply: replace it with a new one.
     if r is .Err(e) {
-        let detail = "$e"
+        let reason = failure(e)
         let fresh = try pg.connect(p.config)
         if move fresh is .Ok(other) {
             c.close()
             c = move other
         }
         give_back(p.idle, move c)
-        fail unavailable(detail)
+        fail reason
     }
     give_back(p.idle, move c)
     let .Ok(res) = r else { return "" }
@@ -121,6 +121,15 @@ pub fn Pool.text(p: Pool, sql: str, params: [pg.Param]) -> str needs { Io } fail
     match res.rows[0][0] {
         .Some(b) => std.bytes.to_str(b) ?? fail unavailable("invalid text"),
         .None => "",
+    }
+}
+
+/// Classes 22 and 23 are about the values themselves. The rest may pass: connection, locks, disk, missing table.
+pub fn failure(e: pg.Error) -> core.ports.Unavailable {
+    match e {
+        // The other fields may quote whole rows, with personal data.
+        .Server(s) => core.ports.Unavailable { resource: "postgres", detail: "${s.code} ${s.message}", refused: s.code.starts_with("22") || s.code.starts_with("23") },
+        _ => unavailable("$e"),
     }
 }
 

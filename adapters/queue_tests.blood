@@ -1,0 +1,205 @@
+/// Need RabbitMQ and Postgres running, and no worker: it would take the messages.
+namespace adapters
+
+/// A fake service: refuses any message with a line that starts with "bad", and is down for some calls.
+shareable service Scene {
+    fn call(lines: [str]) fails { core.ports.Unavailable }
+    fn done() -> Vec<str>
+    fn note(line: str)
+    fn log() -> Vec<str>
+}
+
+layer SceneMem(down_from: u64, down_calls: u64): Scene {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let handled: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn call(lines: [str]) fails { core.ports.Unavailable } {
+        let n = calls.with_mutex({ mut c => c = c + 1; c })
+        if n > down_from && n <= down_from + down_calls { fail core.ports.Unavailable { resource: "ledger", detail: "timeout" } }
+        if lines.to_vec().find_index({ l => l.starts_with("bad") }).is_some() {
+            fail core.ports.Unavailable { resource: "ledger", detail: "wrong value", refused: true }
+        }
+        handled.with_mutex({ mut v => for l in lines { v.push(l.clone()) } })
+    }
+    fn done() -> Vec<str> { handled.with_mutex({ v => v.clone() }) }
+    fn note(line: str) { notes.with_mutex({ mut v => v.push(line.clone()) }) }
+    fn log() -> Vec<str> { notes.with_mutex({ v => v.clone() }) }
+}
+
+layer Notebook: adapters.log.Log needs { Scene } { fn write(line: str) { Scene.note(line) } }
+
+priv fn lines_of(m: amqp.Delivery) -> Vec<str> { std.text.from_utf8_lossy(m.body).lines().map({ l => l.clone() }) }
+
+layer FakeWork: adapters.queue.Work needs { Scene } {
+    fn run(batch: [amqp.Delivery]) -> Vec<u64> fails { core.ports.Unavailable } {
+        let lines: Vec<str> = []
+        for m in batch {
+            for l in lines_of(m) { lines.push(l.clone()) }
+        }
+        Scene.call(lines)?
+        []
+    }
+    fn describe(m: amqp.Delivery) -> str { lines_of(m)[0].clone() }
+    fn split(m: amqp.Delivery) -> Vec<str> { lines_of(m) }
+}
+
+priv fn serve(url: str, queue: str) needs { adapters.queue.Io, Scene, adapters.log.Log } {
+    provide { FakeWork } { adapters.queue.consume(url, queue, 10) }
+}
+
+/// Runs the consumer until this many lines were handled and written to the log, or 20 seconds went by.
+priv fn serve_until(url: str, queue: str, handled: u64, logged: u64) -> Vec<str> needs { adapters.queue.Io, Scene, adapters.log.Log, std.tasks.Tasks } {
+    let log: Vec<str> = []
+    scope {
+        let task = fork { serve(url, queue) }
+        for _ in 0..200 {
+            log = Scene.log()
+            if Scene.done().len() >= handled && log.len() >= logged { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        }
+        std.tasks.Task.cancel(move task)
+    }
+    log
+}
+
+/// Takes this message out of the dead-letter queue and leaves the others.
+priv fn exhume(channel: amqp.Channel, body: str) -> Option<amqp.Delivery> needs { adapters.queue.Io } fails { amqp.Error } {
+    let others: Vec<amqp.Delivery> = []
+    let found: Option<amqp.Delivery> = .None
+    while found.is_none() {
+        let .Some(m) = channel.get(adapters.queue.DEAD)? else { break }
+        if std.text.from_utf8_lossy(m.body) == body {
+            channel.ack(m)?
+            found = .Some(m)
+        } else { others.push(m) }
+    }
+    for m in others { channel.reject(m, true)? }
+    found
+}
+
+priv fn send(channel: amqp.Channel, queue: str, bodies: [str]) needs { adapters.queue.Io } fails { amqp.Error } {
+    let _ = channel.queue_declare(queue, amqp.QueueDeclareOptions { durable: true })?
+    for b in bodies { let _ = channel.publish("", queue, b)? }
+    channel.wait_for_confirms()?
+}
+
+test "a service that is down makes the message wait, however long it takes" {
+    provide { Rede, std.tasks.PoolTasks, SceneMem(0, adapters.queue.ATTEMPTS + 2), Notebook } {
+        let url = Config.from_env().rabbitmq_url
+        let n = new()?
+        let queue = "test.$n"
+        adapters.queue.declare(url)?
+        let connection = amqp.Connection.connect(url)?
+        defer connection.close()
+        let channel = connection.create_confirm_channel()?
+        defer channel.close()
+        send(channel, queue, ["a$n", "b$n"])?
+        let log = serve_until(url, queue, 2, 2)
+        assert Scene.done() == ["a$n", "b$n"]
+        assert exhume(channel, "a$n")?.is_none() && exhume(channel, "b$n")?.is_none()
+        assert channel.queue_delete(queue)? == 0
+        assert log.len() == 2
+        assert log[0].ends_with("$queue: ledger failed, 1 in a row: timeout. Back in the queue: 2, from a$n")
+        assert log[1].ends_with("$queue: working again, failures: 7")
+    }
+}
+
+test "only the refused part of a message goes to the dead-letter queue" {
+    provide { Rede, std.tasks.PoolTasks, SceneMem(0, 0), Notebook } {
+        let url = Config.from_env().rabbitmq_url
+        let n = new()?
+        let queue = "test.$n"
+        adapters.queue.declare(url)?
+        let connection = amqp.Connection.connect(url)?
+        defer connection.close()
+        let channel = connection.create_confirm_channel()?
+        defer channel.close()
+        send(channel, queue, ["a", "b\nbad$n\nc", "d"])?
+        let log = serve_until(url, queue, 4, 1)
+        let done = Scene.done()
+        done.sort()
+        assert done == ["a", "b", "c", "d"]
+        let .Some(dead) = exhume(channel, "bad$n")? else { fail core.ports.Unavailable { resource: adapters.queue.DEAD.clone() } }
+        let headers = dead.properties.headers
+        assert headers.get_view("queue") is .Some(q) && q.as_str() == .Some(queue.clone())
+        assert headers.get_view("error") is .Some(e) && e.as_str() == .Some("ledger: wrong value")
+        assert headers.get_view("attempts") is .Some(a) && a.as_i64() == .Some(5)
+        assert channel.queue_delete(queue)? == 0
+        assert log.len() == 1 && log[0].ends_with("$queue: gave up on bad$n after 5 attempts, moved to worker.dead: ledger: wrong value")
+    }
+}
+
+test "an outage while a refused message is tried again does not use up its attempts" {
+    provide { Rede, std.tasks.PoolTasks, SceneMem(3, 1), Notebook } {
+        let url = Config.from_env().rabbitmq_url
+        let n = new()?
+        let queue = "test.$n"
+        adapters.queue.declare(url)?
+        let connection = amqp.Connection.connect(url)?
+        defer connection.close()
+        let channel = connection.create_confirm_channel()?
+        defer channel.close()
+        send(channel, queue, ["bad$n"])?
+        let log = serve_until(url, queue, 0, 2)
+        assert log[0].contains("ledger failed, 1 in a row: timeout") && log[1].contains("gave up on bad$n after 5 attempts")
+        assert exhume(channel, "bad$n")?.is_some() && exhume(channel, "bad$n")?.is_none()
+        assert channel.queue_delete(queue)? == 0
+    }
+}
+
+priv fn posting(sequence: u64, account: u64, amount: str) -> str {
+    let sides = "\"debit_account\":{\"id\":\"$account\",\"debits_posted\":5,\"credits_posted\":0},\"credit_account\":{\"id\":\"${account + 1}\",\"debits_posted\":0,\"credits_posted\":5}"
+    "{\"timestamp\":\"$sequence\",\"type\":\"single_phase\",\"transfer\":{\"id\":\"$sequence\",\"amount\":\"$amount\"},$sides}"
+}
+
+priv fn stored(pool: adapters.postgres.Pool, account: u64) -> bool needs { adapters.postgres.Io } {
+    (pool.text("SELECT count(*) FROM entries WHERE account = $1::bigint", [pg.Param.text("$account")]) ?? "0") == "1"
+}
+
+/// Runs the consumer of ledger events until the account has its entry and the line is in the log, or 20 seconds went by.
+priv fn store_until(pool: adapters.postgres.Pool, url: str, account: u64, line: str) -> bool
+    needs { adapters.queue.Io, core.ports.Transactions, Scene, adapters.log.Log, std.tasks.Tasks } {
+    let done = false
+    scope {
+        let task = fork { adapters.queue.process_movements(url) }
+        for _ in 0..200 {
+            done = stored(pool, account) && Scene.log().find_index({ l => l.contains(line) }).is_some()
+            if done { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        }
+        std.tasks.Task.cancel(move task)
+    }
+    done
+}
+
+test "a ledger event that Postgres refuses does not hold back the others" {
+    provide { Rede, std.tasks.PoolTasks, SceneMem(0, 0), Notebook } {
+        let c = Config.from_env()
+        let pool = adapters.postgres.Pool.open(c.postgres_url, 2)?
+        defer pool.close()
+        provide { adapters.postgres.Transactions(pool, OURS) } {
+            let n = new()?
+            adapters.queue.declare(c.rabbitmq_url)?
+            let connection = amqp.Connection.connect(c.rabbitmq_url)?
+            defer connection.close()
+            let channel = connection.create_confirm_channel()?
+            defer channel.close()
+            // One more than a bigint holds.
+            let bad = posting(n, n, "9223372036854775808")
+            for body in [bad.clone(), posting(n + 1, n, "5")] { let _ = channel.publish("", adapters.queue.MOVEMENTS, body)? }
+            channel.wait_for_confirms()?
+            let line = "ledger.events: gave up on event $n of transfer $n after 5 attempts, moved to worker.dead: postgres: 22003"
+            assert store_until(pool, c.rabbitmq_url, n, line)
+            assert exhume(channel, bad)?.is_some()
+        }
+    }
+}
+
+test "only an answer about the data itself counts as a refusal" {
+    for code in ["22003", "22P05", "23514", "23505"] { assert adapters.postgres.failure(.Server(pg.ServerError { code: code.clone() })).refused }
+    for code in ["40P01", "53100", "53300", "57P01", "42P01", "25006", "XX000"] { assert !adapters.postgres.failure(.Server(pg.ServerError { code: code.clone() })).refused }
+    assert !adapters.postgres.failure(.Closed).refused && !adapters.postgres.failure(.Io("connection refused")).refused
+    for status in [400u16, 413, 422] { assert adapters.spi.failure(status).refused }
+    for status in [401u16, 403, 404, 408, 410, 429, 500, 502, 503, 504] { assert !adapters.spi.failure(status).refused }
+}
