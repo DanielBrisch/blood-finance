@@ -121,7 +121,10 @@ blood test apps/spi-sim
 blood test apps/loadgen
 blood test adapters          # needs the services running and leaves data behind; run scripts/reset.sh afterwards
 scripts/test-failures.sh     # failing SPI, killed worker and CDC; the money must balance
+scripts/lint.sh              # fails on warnings that are not in scripts/lint-baseline.txt
 ```
+
+GitHub Actions runs the linter and the first five packages on every pull request and on pushes to `main`. The `adapters` tests and the failure test need the services, so run them by hand.
 
 In three consecutive runs of the failure test, with clean data and the worker and the CDC killed three times in each, every Pix (6,050 to 25,522 per run) reached an outcome and the money balanced.
 
